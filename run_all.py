@@ -12,9 +12,11 @@ for k MBPP+ functions in one module and passes only if every one of them passes 
   python run_all.py --selfcheck                          # downloads MBPP+ once, verifies tasks + composites
   python run_all.py                                      # k=1: qwen-coder + qwen3, 3 setups x 20 tasks x 3 runs
   python run_all.py --k 3                                # 20 composite tasks of 3 functions each
+  python run_all.py --k 1,2,3,5                          # several k in one go, each model loaded once
   python run_all.py --k 2 --composites 10 --runs 2       # smaller composite run
   python run_all.py --rescore results/qwen-coder.jsonl   # re-grade saved code with MBPP+ tests (no GPU)
   python run_all.py --analyze-only                       # rebuild every summary and plot from results/
+  python run_all.py --k 2 --results /some/folder         # store results somewhere other than ./results
 
 Writes results/k<k>/<model>.jsonl (resumable), results/k<k>/summary.md + plots, and, once k=1 and a
 larger k are done, results/scaling.md + scaling.png. Needs: torch with CUDA, transformers>=4.56,
@@ -587,14 +589,31 @@ def grade(batch, codes):
     return results
 
 
+LOADED_AGENT = {}
+
+
+def agent_for(model):
+    """Keeps one model on the GPU across k values; loading another model releases the previous one."""
+    if model not in LOADED_AGENT:
+        LOADED_AGENT.clear()
+        LOADED_AGENT[model] = Agent(MODELS[model])
+    return LOADED_AGENT[model]
+
+
 def run_model(model, setups, runs, groups, folder, batch_size):
     results_path = folder / f"{model}.jsonl"
     finished = done_keys(results_path)
-    agent = Agent(MODELS[model])
+    pending = {
+        setup: [(g, run) for g in groups for run in range(runs) if (model, setup, group_id(g), run) not in finished]
+        for setup in setups
+    }
+    if not any(pending.values()):
+        print(f"{model} k={len(groups[0])} {','.join(setups)}: all attempts already done", flush=True)
+        return
+    agent = agent_for(model)
     for setup in setups:
-        pending = [(g, run) for g in groups for run in range(runs) if (model, setup, group_id(g), run) not in finished]
-        for start in range(0, len(pending), batch_size):
-            batch = pending[start : start + batch_size]
+        for start in range(0, len(pending[setup]), batch_size):
+            batch = pending[setup][start : start + batch_size]
             first_group, first_run = batch[0]
             CURRENT_STEP.update(setup=setup, task=group_id(first_group), run=first_run, batch=len(batch))
             seed = 1000 * first_run + sum(t["task_id"] for t in first_group)
@@ -627,7 +646,6 @@ def run_model(model, setups, runs, groups, folder, batch_size):
                     f"{'PASS' if passed else 'fail'}{functions} {row['completion_tokens']} tok {row['gpu_seconds']}s",
                     flush=True,
                 )
-    del agent
 
 
 def error_report(model, error):
@@ -682,18 +700,21 @@ def analyze():
 
 
 def main():
+    global RESULTS
     parser = argparse.ArgumentParser()
     parser.add_argument("--models", default="qwen-coder,qwen3")
     parser.add_argument("--setups", default="A,B,C")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--limit", type=int, default=20, help="pool size: the first N MBPP+ test-split tasks")
-    parser.add_argument("--k", type=int, default=1, help="functions per task; 1 = plain MBPP+ tasks")
+    parser.add_argument("--k", default="1", help="functions per task, one value or a list like 1,2,3,5; 1 = plain MBPP+ tasks")
     parser.add_argument("--composites", type=int, default=20, help="number of composite tasks when k > 1")
     parser.add_argument("--batch", type=int, default=16, help="attempts generated together on the GPU")
+    parser.add_argument("--results", default="results", help="folder for result files, summaries and plots")
     parser.add_argument("--selfcheck", action="store_true")
     parser.add_argument("--rescore", nargs="+", metavar="JSONL")
     parser.add_argument("--analyze-only", action="store_true")
     args = parser.parse_args()
+    RESULTS = Path(args.results)
 
     CURRENT_STEP["setup"] = "loading MBPP+"
     try:
@@ -705,24 +726,26 @@ def main():
         if args.rescore:
             CURRENT_STEP["setup"] = "rescore"
             return rescore(args.rescore, tasks)
-        folder = RESULTS / f"k{args.k}"
-        folder.mkdir(parents=True, exist_ok=True)
+        groups_by_k = {}
         if not args.analyze_only:
-            CURRENT_STEP["setup"] = f"building k={args.k} tasks"
-            groups = task_groups(pool, args.k, args.composites)
+            for k in [int(value) for value in args.k.split(",")]:
+                CURRENT_STEP["setup"] = f"building k={k} tasks"
+                (RESULTS / f"k{k}").mkdir(parents=True, exist_ok=True)
+                groups_by_k[k] = task_groups(pool, k, args.composites)
     except Exception as error:
         error_report("setup", error)
         sys.exit(1)
 
-    if not args.analyze_only:
-        for model in args.models.split(","):
+    for model in args.models.split(",") if groups_by_k else []:
+        for k, groups in groups_by_k.items():
             CURRENT_STEP.clear()
-            CURRENT_STEP["setup"] = "loading model"
+            CURRENT_STEP.update(setup="loading model", k=k)
             try:
-                run_model(model, args.setups.split(","), args.runs, groups, folder, args.batch)
+                run_model(model, args.setups.split(","), args.runs, groups, RESULTS / f"k{k}", args.batch)
             except Exception as error:
-                error_report(model, error)
-                print(f"SKIPPED {model}; continuing with the next model", flush=True)
+                error_report(f"{model} k={k}", error)
+                print(f"SKIPPED {model} k={k}; continuing", flush=True)
+        LOADED_AGENT.clear()
     CURRENT_STEP.clear()
     CURRENT_STEP["setup"] = "analysis"
     try:

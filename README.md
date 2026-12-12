@@ -29,29 +29,21 @@ python run_all.py --selfcheck                          # no GPU: downloads MBPP+
 python run_all.py                                      # k=1: qwen-coder + qwen3
 python run_all.py --k 2                                # 20 composites of 2 functions
 python run_all.py --k 3                                # 20 composites of 3 functions
+python run_all.py --k 1,2,3,5                          # several k in one go, each model loaded once
 python run_all.py --rescore results/qwen-coder.jsonl   # re-grade older MBPP-graded code with MBPP+ tests
 python run_all.py --models qwen-coder,qwen3,llama,gemma   # after `hf auth login` for the gated two
 ```
 
+To start fresh but keep try 2's finished k=1 and k=2 attempts, run `python rebuild_try2.py [results folder]`
+first. It rebuilds them from the output saved in `Try1-2.ipynb` and never overwrites existing result files.
+
 Other flags: `--runs 3`, `--limit 20` (pool size), `--composites 20`, `--setups A,B,C`, `--analyze-only`,
 `--batch 16` (attempts generated together on the GPU; halved automatically if GPU memory runs out).
+`--results DIR` (folder for all result files; default `results`).
 Runs are resumable: rerun the same command after a disconnect.
 
 Each batch of attempts shares one sampling seed, and *GPU s / attempt* is the batch's GPU time split
 evenly over its attempts.
-
-## Run on Colab without losing results
-
-A Colab machine's disk is wiped when the session ends. `colab_run.py` runs one (k, model, setup) step
-at a time and downloads `results.zip` to your computer after each step:
-
-```
-%run colab_run.py                          # k = 1,2,3 for qwen-coder and qwen3
-%run colab_run.py 1,2,3,5 qwen-coder,qwen3
-```
-
-In a new session, upload the newest downloaded zip as `results.zip` next to `colab_run.py` and `%run`
-again: it unpacks it and skips every attempt that is already done.
 
 ## Output
 
