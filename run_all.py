@@ -1,22 +1,29 @@
-"""Single agent vs. agent team on 20 MBPP tasks: experiment, analysis and plots in one file.
+"""Single agent vs. agent team on MBPP+ tasks, alone (k=1) or merged into composite tasks of k functions.
 
-Setups (same model, same task text, same tests shown in every prompt):
+Setups (same model, same task text in every prompt):
   A  single agent: task -> code
   B  one agent plans, then codes, in a single answer
   C  planner agent writes the plan, a separate coder agent writes the code
 
-  python run_all.py --selfcheck                          # reference solutions pass, no GPU needed
-  python run_all.py --models qwen-coder --limit 2 --runs 1   # smoke test
-  python run_all.py                                       # qwen-coder + qwen3, 3 setups x 20 tasks x 3 runs
-  python run_all.py --models qwen-coder,qwen3,llama,gemma # llama/gemma need `hf auth login` first
-  python run_all.py --analyze-only                        # rebuild summary + plots from results/
+Tasks come from MBPP+ (EvalPlus): the hand-verified sanitized MBPP problems with many more hidden tests.
+Prompts show MBPP's 3 example asserts; grading runs the full MBPP+ test. A composite task of size k asks
+for k MBPP+ functions in one module and passes only if every one of them passes its MBPP+ test.
 
-Writes results/<model>.jsonl (resumable), results/summary.md, results/pass_rate.png, results/cost.png.
-Needs: torch with CUDA, transformers>=4.56, matplotlib.
+  python run_all.py --selfcheck                          # downloads MBPP+ once, verifies tasks + composites
+  python run_all.py                                      # k=1: qwen-coder + qwen3, 3 setups x 20 tasks x 3 runs
+  python run_all.py --k 3                                # 20 composite tasks of 3 functions each
+  python run_all.py --k 2 --composites 10 --runs 2       # smaller composite run
+  python run_all.py --rescore results/qwen-coder.jsonl   # re-grade saved code with MBPP+ tests (no GPU)
+  python run_all.py --analyze-only                       # rebuild every summary and plot from results/
+
+Writes results/k<k>/<model>.jsonl (resumable), results/k<k>/summary.md + plots, and, once k=1 and a
+larger k are done, results/scaling.md + scaling.png. Needs: torch with CUDA, transformers>=4.56,
+datasets, matplotlib.
 """
 
 import argparse
 import json
+import random
 import re
 import statistics
 import subprocess
@@ -25,15 +32,13 @@ import tempfile
 import time
 import traceback
 from collections import defaultdict
-from math import comb
+from math import comb, prod
 from pathlib import Path
 
 RESULTS = Path("results")
-
-# First 20 test-split tasks (IDs 11-510) of MBPP's hand-verified sanitized set.
-TASKS = json.loads(r"""
-[{"task_id": 11, "prompt": "Write a python function to remove first and last occurrence of a given character from the string.", "code": "def remove_Occ(s,ch): \n    for i in range(len(s)): \n        if (s[i] == ch): \n            s = s[0 : i] + s[i + 1:] \n            break\n    for i in range(len(s) - 1,-1,-1):  \n        if (s[i] == ch): \n            s = s[0 : i] + s[i + 1:] \n            break\n    return s ", "test_imports": [], "test_list": ["assert remove_Occ(\"hello\",\"l\") == \"heo\"", "assert remove_Occ(\"abcda\",\"a\") == \"bcd\"", "assert remove_Occ(\"PHP\",\"P\") == \"H\""]}, {"task_id": 12, "prompt": "Write a function to sort a given matrix in ascending order according to the sum of its rows.", "code": "def sort_matrix(M):\n    result = sorted(M, key=sum)\n    return result", "test_imports": [], "test_list": ["assert sort_matrix([[1, 2, 3], [2, 4, 5], [1, 1, 1]])==[[1, 1, 1], [1, 2, 3], [2, 4, 5]]", "assert sort_matrix([[1, 2, 3], [-2, 4, -5], [1, -1, 1]])==[[-2, 4, -5], [1, -1, 1], [1, 2, 3]]", "assert sort_matrix([[5,8,9],[6,4,3],[2,1,4]])==[[2, 1, 4], [6, 4, 3], [5, 8, 9]]"]}, {"task_id": 14, "prompt": "Write a python function to find the volume of a triangular prism.", "code": "def find_Volume(l,b,h) : \n    return ((l * b * h) / 2) ", "test_imports": [], "test_list": ["assert find_Volume(10,8,6) == 240", "assert find_Volume(3,2,2) == 6", "assert find_Volume(1,2,1) == 1"]}, {"task_id": 16, "prompt": "Write a function to that returns true if the input string contains sequences of lowercase letters joined with an underscore and false otherwise.", "code": "import re\ndef text_lowercase_underscore(text):\n        patterns = '^[a-z]+_[a-z]+$'\n        if re.search(patterns,  text):\n                return True\n        else:\n                return False", "test_imports": [], "test_list": ["assert text_lowercase_underscore(\"aab_cbbbc\")==(True)", "assert text_lowercase_underscore(\"aab_Abbbc\")==(False)", "assert text_lowercase_underscore(\"Aaab_abbbc\")==(False)"]}, {"task_id": 17, "prompt": "Write a function that returns the perimeter of a square given its side length as input.", "code": "def square_perimeter(a):\n  perimeter=4*a\n  return perimeter", "test_imports": [], "test_list": ["assert square_perimeter(10)==40", "assert square_perimeter(5)==20", "assert square_perimeter(4)==16"]}, {"task_id": 18, "prompt": "Write a function to remove characters from the first string which are present in the second string.", "code": "NO_OF_CHARS = 256\ndef str_to_list(string): \n\ttemp = [] \n\tfor x in string: \n\t\ttemp.append(x) \n\treturn temp \ndef lst_to_string(List): \n\treturn ''.join(List) \ndef get_char_count_array(string): \n\tcount = [0] * NO_OF_CHARS \n\tfor i in string: \n\t\tcount[ord(i)] += 1\n\treturn count \ndef remove_dirty_chars(string, second_string): \n\tcount = get_char_count_array(second_string) \n\tip_ind = 0\n\tres_ind = 0\n\ttemp = '' \n\tstr_list = str_to_list(string) \n\twhile ip_ind != len(str_list): \n\t\ttemp = str_list[ip_ind] \n\t\tif count[ord(temp)] == 0: \n\t\t\tstr_list[res_ind] = str_list[ip_ind] \n\t\t\tres_ind += 1\n\t\tip_ind+=1\n\treturn lst_to_string(str_list[0:res_ind]) ", "test_imports": [], "test_list": ["assert remove_dirty_chars(\"probasscurve\", \"pros\") == 'bacuve'", "assert remove_dirty_chars(\"digitalindia\", \"talent\") == 'digiidi'", "assert remove_dirty_chars(\"exoticmiles\", \"toxic\") == 'emles'"]}, {"task_id": 19, "prompt": "Write a function to find whether a given array of integers contains any duplicate element.", "code": "def test_duplicate(arraynums):\n    nums_set = set(arraynums)    \n    return len(arraynums) != len(nums_set)     ", "test_imports": [], "test_list": ["assert test_duplicate(([1,2,3,4,5]))==False", "assert test_duplicate(([1,2,3,4, 4]))==True", "assert test_duplicate([1,1,2,2,3,3,4,4,5])==True"]}, {"task_id": 20, "prompt": "Write a function to check if the given number is woodball or not.", "code": "def is_woodall(x): \n\tif (x % 2 == 0): \n\t\treturn False\n\tif (x == 1): \n\t\treturn True\n\tx = x + 1 \n\tp = 0\n\twhile (x % 2 == 0): \n\t\tx = x/2\n\t\tp = p + 1\n\t\tif (p == x): \n\t\t\treturn True\n\treturn False", "test_imports": [], "test_list": ["assert is_woodall(383) == True", "assert is_woodall(254) == False", "assert is_woodall(200) == False"]}, {"task_id": 56, "prompt": "Write a python function to check if a given number is one less than twice its reverse.", "code": "def rev(num):    \n    rev_num = 0\n    while (num > 0):  \n        rev_num = (rev_num * 10 + num % 10) \n        num = num // 10  \n    return rev_num  \ndef check(n):    \n    return (2 * rev(n) == n + 1)  ", "test_imports": [], "test_list": ["assert check(70) == False", "assert check(23) == False", "assert check(73) == True"]}, {"task_id": 57, "prompt": "Write a python function to find the largest number that can be formed with the given list of digits.", "code": "def find_Max_Num(arr) : \n    n = len(arr)\n    arr.sort(reverse = True) \n    num = arr[0] \n    for i in range(1,n) : \n        num = num * 10 + arr[i] \n    return num ", "test_imports": [], "test_list": ["assert find_Max_Num([1,2,3]) == 321", "assert find_Max_Num([4,5,6,1]) == 6541", "assert find_Max_Num([1,2,3,9]) == 9321"]}, {"task_id": 58, "prompt": "Write a python function to check whether the given two integers have opposite sign or not.", "code": "def opposite_Signs(x,y): \n    return ((x ^ y) < 0); ", "test_imports": [], "test_list": ["assert opposite_Signs(1,-2) == True", "assert opposite_Signs(3,2) == False", "assert opposite_Signs(-10,-10) == False", "assert opposite_Signs(-2,2) == True"]}, {"task_id": 59, "prompt": "Write a function to find the nth octagonal number.", "code": "def is_octagonal(n): \n\treturn 3 * n * n - 2 * n ", "test_imports": [], "test_list": ["assert is_octagonal(5) == 65", "assert is_octagonal(10) == 280", "assert is_octagonal(15) == 645"]}, {"task_id": 61, "prompt": "Write a python function to count the number of substrings with the sum of digits equal to their length.", "code": "from collections import defaultdict\ndef count_Substrings(s):\n    n = len(s)\n    count,sum = 0,0\n    mp = defaultdict(lambda : 0)\n    mp[0] += 1\n    for i in range(n):\n        sum += ord(s[i]) - ord('0')\n        count += mp[sum - (i + 1)]\n        mp[sum - (i + 1)] += 1\n    return count", "test_imports": [], "test_list": ["assert count_Substrings('112112') == 6", "assert count_Substrings('111') == 6", "assert count_Substrings('1101112') == 12"]}, {"task_id": 62, "prompt": "Write a python function to find smallest number in a list.", "code": "def smallest_num(xs):\n  return min(xs)\n", "test_imports": [], "test_list": ["assert smallest_num([10, 20, 1, 45, 99]) == 1", "assert smallest_num([1, 2, 3]) == 1", "assert smallest_num([45, 46, 50, 60]) == 45"]}, {"task_id": 63, "prompt": "Write a function to find the maximum difference between available pairs in the given tuple list.", "code": "def max_difference(test_list):\n  temp = [abs(b - a) for a, b in test_list]\n  res = max(temp)\n  return (res) ", "test_imports": [], "test_list": ["assert max_difference([(3, 5), (1, 7), (10, 3), (1, 2)]) == 7", "assert max_difference([(4, 6), (2, 17), (9, 13), (11, 12)]) == 15", "assert max_difference([(12, 35), (21, 27), (13, 23), (41, 22)]) == 23"]}, {"task_id": 64, "prompt": "Write a function to sort a list of tuples using the second value of each tuple.", "code": "def subject_marks(subjectmarks):\n#subject_marks = [('English', 88), ('Science', 90), ('Maths', 97), ('Social sciences', 82)])\n subjectmarks.sort(key = lambda x: x[1])\n return subjectmarks", "test_imports": [], "test_list": ["assert subject_marks([('English', 88), ('Science', 90), ('Maths', 97), ('Social sciences', 82)])==[('Social sciences', 82), ('English', 88), ('Science', 90), ('Maths', 97)]", "assert subject_marks([('Telugu',49),('Hindhi',54),('Social',33)])==([('Social',33),('Telugu',49),('Hindhi',54)])", "assert subject_marks([('Physics',96),('Chemistry',97),('Biology',45)])==([('Biology',45),('Physics',96),('Chemistry',97)])"]}, {"task_id": 65, "prompt": "Write a function to flatten a list and sum all of its elements.", "code": "def recursive_list_sum(data_list):\n\ttotal = 0\n\tfor element in data_list:\n\t\tif type(element) == type([]):\n\t\t\ttotal = total + recursive_list_sum(element)\n\t\telse:\n\t\t\ttotal = total + element\n\treturn total", "test_imports": [], "test_list": ["assert recursive_list_sum(([1, 2, [3,4],[5,6]]))==21", "assert recursive_list_sum(([7, 10, [15,14],[19,41]]))==106", "assert recursive_list_sum(([10, 20, [30,40],[50,60]]))==210"]}, {"task_id": 66, "prompt": "Write a python function to count the number of positive numbers in a list.", "code": "def pos_count(list):\n  pos_count= 0\n  for num in list: \n    if num >= 0: \n      pos_count += 1\n  return pos_count ", "test_imports": [], "test_list": ["assert pos_count([1,-2,3,-4]) == 2", "assert pos_count([3,4,5,-1]) == 3", "assert pos_count([1,2,3,4]) == 4"]}, {"task_id": 67, "prompt": "Write a function to find the number of ways to partition a set of Bell numbers.", "code": "def bell_number(n):   \n    bell = [[0 for i in range(n+1)] for j in range(n+1)] \n    bell[0][0] = 1\n    for i in range(1, n+1): \n        bell[i][0] = bell[i-1][i-1]  \n        for j in range(1, i+1): \n            bell[i][j] = bell[i-1][j-1] + bell[i][j-1]   \n    return bell[n][0] ", "test_imports": [], "test_list": ["assert bell_number(2)==2", "assert bell_number(10)==115975", "assert bell_number(56)==6775685320645824322581483068371419745979053216268760300"]}, {"task_id": 68, "prompt": "Write a python function to check whether the given array is monotonic or not.", "code": "def is_Monotonic(A): \n    return (all(A[i] <= A[i + 1] for i in range(len(A) - 1)) or\n            all(A[i] >= A[i + 1] for i in range(len(A) - 1))) ", "test_imports": [], "test_list": ["assert is_Monotonic([6, 5, 4, 4]) == True", "assert is_Monotonic([1, 2, 2, 3]) == True", "assert is_Monotonic([1, 3, 2]) == False"]}]
-""")
+MBPP_PLUS_FILE = Path("mbppplus.json")  # local copy of the Hugging Face dataset, made on first use
+TEST_SPLIT = range(11, 511)  # MBPP's test split; IDs 1-10 are its few-shot examples
+COMPOSITE_SEED = 2026  # fixed, so every model and every rerun gets the same composite tasks
 
 MODELS = {
     "qwen-coder": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
@@ -44,47 +49,126 @@ MODELS = {
 
 TEMPERATURE = 0.7  # sampling, so the 3 runs can differ and variance is measurable
 TOP_P = 0.95
-TEST_TIMEOUT_SECONDS = 10
+TEST_TIMEOUT_SECONDS = 20  # per function; MBPP+ runs many more inputs than MBPP's 3 asserts
 
 CODER_SYSTEM = "You are an expert Python programmer."
 PLANNER_SYSTEM = "You are a software architect. You write plans, you never write code."
-PLAN_INSTRUCTION = "write a short step-by-step plan (at most 5 numbered steps)"
 CODE_ONLY = "Reply with a single ```python code block and nothing else."
 
 
-def task_text(task):
+def load_mbpp_plus():
+    """MBPP+ test-split tasks: prompt, reference code, MBPP's example asserts and the full MBPP+ test."""
+    if not MBPP_PLUS_FILE.exists():
+        from datasets import load_dataset
+
+        fields = ["task_id", "prompt", "code", "test_imports", "test_list", "test"]
+        rows = [{field: row[field] for field in fields} for row in load_dataset("evalplus/mbppplus", split="test")]
+        MBPP_PLUS_FILE.write_text(json.dumps(rows))
+    tasks = json.loads(MBPP_PLUS_FILE.read_text())
+    for task in tasks:
+        task["task_id"] = int(str(task["task_id"]).split("/")[-1])  # accepts 11 and "Mbpp/11"
+    return sorted((t for t in tasks if t["task_id"] in TEST_SPLIT), key=lambda t: t["task_id"])
+
+
+def defined_names(code):
+    return re.findall(r"^(?:def|class) (\w+)", code, re.MULTILINE)
+
+
+def make_composites(pool, k, count):
+    """Groups of k different tasks, dealt from repeated shuffles of the pool so every task appears about
+    equally often. A group is kept only if no function names clash and the k reference solutions,
+    pasted into one module, pass all k MBPP+ tests: every composite is proven solvable."""
+    rng = random.Random(COMPOSITE_SEED + k)
+    composites, seen, deck = [], set(), []
+    for _ in range(100 * count):
+        if len(composites) == count:
+            break
+        if len(deck) < k:
+            deck = rng.sample(pool, len(pool))  # leftovers of the previous shuffle are dropped
+        group, deck = deck[:k], deck[k:]
+        ids = frozenset(t["task_id"] for t in group)
+        names = [name for t in group for name in defined_names(t["code"])]
+        if ids in seen or len(names) != len(set(names)):
+            continue
+        reference = "\n\n".join(t["code"] for t in group)
+        if all(run_tests(t, reference)[0] for t in group):
+            seen.add(ids)
+            composites.append(group)
+    assert len(composites) == count, f"only {len(composites)} valid composites of {k} from a pool of {len(pool)}"
+    return composites
+
+
+def task_groups(pool, k, count):
+    """k=1: each pool task alone. k>1: composites, cached in results/k<k>/composites.json for the report."""
+    if k == 1:
+        return [[task] for task in pool]
+    cache = RESULTS / f"k{k}" / "composites.json"
+    by_id = {t["task_id"]: t for t in pool}
+    if cache.exists():
+        saved = json.loads(cache.read_text())
+        if len(saved) == count and all(i in by_id for ids in saved for i in ids):
+            return [[by_id[i] for i in ids] for ids in saved]
+    composites = make_composites(pool, k, count)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps([[t["task_id"] for t in group] for group in composites]))
+    return composites
+
+
+def group_id(group):
+    return group[0]["task_id"] if len(group) == 1 else "+".join(str(t["task_id"]) for t in group)
+
+
+def describe(task):
     tests = "\n".join(task["test_list"])
     return f"{task['prompt']}\nYour code should pass these tests:\n{tests}\n"
 
 
-def prompt_single_agent(task):
-    return task_text(task) + f"\nWrite the Python function. {CODE_ONLY}"
+def task_text(group):
+    if len(group) == 1:
+        return describe(group[0])
+    parts = [f"Write a Python module with the following {len(group)} functions.\n"]
+    parts += [f"Function {i}: {describe(task)}" for i, task in enumerate(group, 1)]
+    return "\n".join(parts)
 
 
-def prompt_plan_then_code(task):
+def deliverable(group):
+    return "the Python function" if len(group) == 1 else f"all {len(group)} Python functions in one module"
+
+
+def plan_instruction(group):
+    steps = "at most 5 numbered steps" if len(group) == 1 else "at most 5 numbered steps per function"
+    return f"write a short step-by-step plan ({steps})"
+
+
+def prompt_single_agent(group):
+    return task_text(group) + f"\nWrite {deliverable(group)}. {CODE_ONLY}"
+
+
+def prompt_plan_then_code(group):
     return (
-        task_text(task)
-        + f"\nFirst {PLAN_INSTRUCTION}. Then write the Python function in a single ```python code block."
+        task_text(group)
+        + f"\nFirst {plan_instruction(group)}. Then write {deliverable(group)} in a single ```python code block."
     )
 
 
-def prompt_planner(task):
-    return task_text(task) + f"\nOnly {PLAN_INSTRUCTION} for solving this. Do not write any code."
+def prompt_planner(group):
+    return task_text(group) + f"\nOnly {plan_instruction(group)} for solving this. Do not write any code."
 
 
-def prompt_coder(task, plan):
+def prompt_coder(group, plan):
     return (
-        task_text(task)
-        + f"\nA planner wrote this plan:\n{plan.strip()}\n\nFollow the plan and write the Python function. {CODE_ONLY}"
+        task_text(group)
+        + f"\nA planner wrote this plan:\n{plan.strip()}\n\nFollow the plan and write {deliverable(group)}. {CODE_ONLY}"
     )
 
 
 def extract_code(answer):
-    """Last fenced block that defines a function; falls back to an unclosed fence, then raw text."""
+    """All fenced blocks that define a function, in order (later definitions win); falls back to an
+    unclosed fence, then raw text. Composite answers often split the functions over several blocks."""
     blocks = re.findall(r"```(?:python|py)?[^\n]*\n(.*?)```", answer, re.DOTALL)
     with_def = [b for b in blocks if "def " in b]
     if with_def:
-        return with_def[-1]
+        return "\n\n".join(with_def)
     if blocks:
         return blocks[-1]
     unclosed = re.search(r"```(?:python|py)?[^\n]*\n(.*)", answer, re.DOTALL)
@@ -92,10 +176,10 @@ def extract_code(answer):
 
 
 def run_tests(task, code):
-    """Imports the solution as a module (so a __main__ block never runs) and executes MBPP's asserts."""
+    """Imports the solution as a module (so a __main__ block never runs) and executes the MBPP+ test."""
     with tempfile.TemporaryDirectory() as folder:
         Path(folder, "solution.py").write_text(code)
-        test_program = "\n".join(task["test_imports"] + ["from solution import *"] + task["test_list"])
+        test_program = "\n".join(task["test_imports"] + ["from solution import *", task["test"]])
         Path(folder, "check.py").write_text(test_program)
         try:
             finished = subprocess.run(
@@ -160,15 +244,16 @@ class Agent:
         return {"text": text, "prompt_tokens": prompt_tokens, "completion_tokens": len(new_tokens), "seconds": seconds}
 
 
-def solve(agent, setup, task, seed):
-    """Returns the final answer text and the list of model calls it took."""
+def solve(agent, setup, group, seed):
+    """Returns the final answer text and the list of model calls it took. Token budgets grow with k."""
+    k = len(group)
     if setup == "A":
-        calls = [agent.ask(CODER_SYSTEM, prompt_single_agent(task), 512, seed)]
+        calls = [agent.ask(CODER_SYSTEM, prompt_single_agent(group), 512 * k, seed)]
     elif setup == "B":
-        calls = [agent.ask(CODER_SYSTEM, prompt_plan_then_code(task), 896, seed)]
+        calls = [agent.ask(CODER_SYSTEM, prompt_plan_then_code(group), 896 * k, seed)]
     else:
-        plan = agent.ask(PLANNER_SYSTEM, prompt_planner(task), 384, seed)
-        code = agent.ask(CODER_SYSTEM, prompt_coder(task, plan["text"]), 512, seed + 1)
+        plan = agent.ask(PLANNER_SYSTEM, prompt_planner(group), 384 * k, seed)
+        code = agent.ask(CODER_SYSTEM, prompt_coder(group, plan["text"]), 512 * k, seed + 1)
         calls = [plan, code]
     return calls[-1]["text"], calls
 
@@ -180,28 +265,6 @@ def done_keys(results_path):
     return {(r["model"], r["setup"], r["task_id"], r["run"]) for r in rows}
 
 
-def selfcheck(tasks):
-    failures = [t["task_id"] for t in tasks if not run_tests(t, t["code"])[0]]
-    assert not failures, f"canonical solutions fail their own tests: {failures}"
-    broken = {**tasks[0], "test_list": ["assert False"]}
-    assert run_tests(broken, tasks[0]["code"]) == (False, "AssertionError")
-    assert extract_code("plan\n```python\ndef f():\n    return 1\n```\ndone") == "def f():\n    return 1\n"
-    print(f"selfcheck ok: {len(tasks)} canonical solutions pass, runner and extractor behave")
-
-
-
-SETUPS = {"A": "A · single agent", "B": "B · plan, then code", "C": "C · planner + coder"}
-SETUP_COLORS = {"A": "#257de0", "B": "#f47230", "C": "#00b894"}
-MODEL_ORDER = ["qwen-coder", "qwen3", "llama", "gemma"]
-
-
-def load_rows():
-    rows = []
-    for path in sorted(RESULTS.glob("*.jsonl")):
-        rows += [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    return rows
-
-
 def mcnemar_exact(only_first, only_second):
     """Two-sided exact McNemar p-value from the two discordant counts."""
     n = only_first + only_second
@@ -209,6 +272,39 @@ def mcnemar_exact(only_first, only_second):
         return 1.0
     tail = sum(comb(n, k) for k in range(min(only_first, only_second) + 1)) / 2**n
     return min(1.0, 2 * tail)
+
+
+def selfcheck(pool, composites):
+    started = time.perf_counter()
+    failures = [t["task_id"] for t in pool if not run_tests(t, t["code"])[0]]
+    assert not failures, f"reference solutions fail their own MBPP+ tests: {failures}"
+    broken = {**pool[0], "test": "assert False"}
+    assert run_tests(broken, pool[0]["code"]) == (False, "AssertionError")
+    two_blocks = "plan\n```python\ndef f():\n    return 1\n```\nand\n```python\ndef g():\n    return 2\n```"
+    assert extract_code(two_blocks) == "def f():\n    return 1\n\n\ndef g():\n    return 2\n"
+    assert abs(mcnemar_exact(0, 6) - 0.03125) < 1e-9 and mcnemar_exact(3, 3) == 1.0
+    built = {k: len(task_groups(pool, k, composites)) for k in (2, 3)}
+    print(
+        f"selfcheck ok in {time.perf_counter() - started:.0f}s: {len(pool)} MBPP+ tasks "
+        f"({pool[0]['task_id']}..{pool[-1]['task_id']}) pass with their reference solutions; "
+        f"verified composites per k: {built}; runner, extractor and McNemar behave"
+    )
+
+
+SETUPS = {"A": "A · single agent", "B": "B · plan, then code", "C": "C · planner + coder"}
+SETUP_COLORS = {"A": "#257de0", "B": "#f47230", "C": "#00b894"}
+MODEL_ORDER = ["qwen-coder", "qwen3", "llama", "gemma"]
+
+
+def load_rows(folder):
+    rows = []
+    for path in sorted(folder.glob("*.jsonl")):
+        rows += [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return rows
+
+
+def ordered_models(present):
+    return [m for m in MODEL_ORDER if m in present] + sorted(present - set(MODEL_ORDER))
 
 
 def summarize(rows):
@@ -263,13 +359,13 @@ def disagreements(rows, model):
             totals[r["task_id"]][r["setup"]] += 1
     return {
         task: {s: f"{counts[task][s]}/{totals[task][s]}" for s in SETUPS if totals[task][s]}
-        for task in sorted(counts)
+        for task in sorted(counts, key=str)
         if len({counts[task][s] for s in SETUPS if totals[task][s]}) > 1
     }
 
 
-def write_summary(rows, summary, models):
-    lines = ["# Results", "", "Pass rate is over all attempts (20 tasks × runs); ± is the standard deviation of the per-run pass rates.", ""]
+def write_summary(rows, summary, models, folder):
+    lines = [f"# Results ({folder.name})", "", "Pass rate is over all attempts (tasks × runs); ± is the standard deviation of the per-run pass rates.", ""]
     lines += ["| Model | Setup | Pass rate | Per-run rates | Tokens / attempt | Output tokens | GPU s / attempt |", "|---|---|---|---|---|---|---|"]
     for model in models:
         for setup in SETUPS:
@@ -295,16 +391,21 @@ def write_summary(rows, summary, models):
         for task, cells in disagreements(rows, model).items():
             lines.append(f"| {task} | " + " | ".join(cells.get(s, "–") for s in SETUPS) + " |")
         lines.append("")
-    (RESULTS / "summary.md").write_text("\n".join(lines))
+    (folder / "summary.md").write_text("\n".join(lines))
 
 
-def plot(summary, models):
+def pyplot():
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     plt.rcParams.update({"font.size": 12, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#999999"})
+    return plt
+
+
+def plot(summary, models, folder):
+    plt = pyplot()
     width = 0.26
     fig, ax = plt.subplots(figsize=(9, 4.8))
     for i, setup in enumerate(SETUPS):
@@ -320,7 +421,7 @@ def plot(summary, models):
     ax.set_axisbelow(True)
     ax.legend(frameon=False, ncols=3, loc="upper center", bbox_to_anchor=(0.5, 1.12))
     fig.tight_layout()
-    fig.savefig(RESULTS / "pass_rate.png", dpi=200)
+    fig.savefig(folder / "pass_rate.png", dpi=200)
 
     fig, ax = plt.subplots(figsize=(9, 4.8))
     for i, setup in enumerate(SETUPS):
@@ -334,34 +435,143 @@ def plot(summary, models):
     ax.set_axisbelow(True)
     ax.legend(frameon=False, ncols=3, loc="upper center", bbox_to_anchor=(0.5, 1.12))
     fig.tight_layout()
-    fig.savefig(RESULTS / "cost.png", dpi=200)
+    fig.savefig(folder / "cost.png", dpi=200)
 
+
+def scaling_table(rows_by_k):
+    """Per (model, setup, k): observed pass rate, share of functions that pass, and the pass rate k=1
+    predicts if the k functions were solved independently (product of their k=1 solve rates)."""
+    single = defaultdict(list)
+    for r in rows_by_k[1]:
+        single[r["model"], r["setup"], r["task_id"]].append(r["passed"])
+    table = {}
+    for k, rows in rows_by_k.items():
+        groups = defaultdict(list)
+        for r in rows:
+            groups[r["model"], r["setup"]].append(r)
+        for (model, setup), group in groups.items():
+            predictions = [
+                prod(statistics.mean(single[model, setup, i]) for i in r["subtask_ids"])
+                for r in group
+                if all((model, setup, i) in single for i in r["subtask_ids"])
+            ]
+            table[model, setup, k] = {
+                "observed": statistics.mean(r["passed"] for r in group),
+                "functions": statistics.mean(statistics.mean(r["subtasks_passed"]) for r in group),
+                "predicted": statistics.mean(predictions) if predictions else None,
+                "attempts": len(group),
+            }
+    return table
+
+
+def write_scaling(table):
+    models = ordered_models({m for m, _, _ in table})
+    ks = sorted({k for _, _, k in table})
+    lines = [
+        "# Pass rate as tasks grow (composite tasks of k functions)",
+        "",
+        "Observed: share of attempts where all k functions pass. Functions: share of single functions that pass.",
+        "Independent: what k=1 predicts if the k functions were solved independently (product of their k=1 solve rates).",
+        "Observed below Independent means combining tasks costs more than the sum of its parts.",
+        "",
+        "| Model | Setup | k | Attempts | Observed | Functions | Independent |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for model in models:
+        for setup in SETUPS:
+            for k in ks:
+                s = table.get((model, setup, k))
+                if s:
+                    predicted = f"{s['predicted']:.1%}" if s["predicted"] is not None and k > 1 else "–"
+                    lines.append(f"| {model} | {SETUPS[setup]} | {k} | {s['attempts']} | {s['observed']:.1%} | {s['functions']:.1%} | {predicted} |")
+    (RESULTS / "scaling.md").write_text("\n".join(lines))
+
+    plt = pyplot()
+    fig, axes = plt.subplots(1, len(models), figsize=(5 * len(models), 4.5), squeeze=False)
+    for ax, model in zip(axes[0], models):
+        for setup in SETUPS:
+            points = [(k, table[model, setup, k]) for k in ks if (model, setup, k) in table]
+            if not points:
+                continue
+            ax.plot([k for k, _ in points], [s["observed"] * 100 for _, s in points], "-o", color=SETUP_COLORS[setup], label=SETUPS[setup])
+            predicted = [(k, s["predicted"]) for k, s in points if s["predicted"] is not None]
+            ax.plot([k for k, _ in predicted], [p * 100 for _, p in predicted], "--", color=SETUP_COLORS[setup], alpha=0.6)
+        ax.set_title(model)
+        ax.set_xlabel("k (functions per task)")
+        ax.set_xticks(ks)
+        ax.set_ylim(0, 100)
+        ax.yaxis.grid(True, color="#e5e5e5")
+    axes[0][0].set_ylabel("Pass rate (%)")
+    axes[0][0].legend(frameon=False, fontsize=10)
+    fig.suptitle("solid: observed    dashed: predicted from k=1 if the k functions were independent", fontsize=11, color="#555555")
+    fig.tight_layout()
+    fig.savefig(RESULTS / "scaling.png", dpi=200)
+
+
+def rescore(paths, tasks):
+    """Re-grades code saved by an earlier run with the MBPP+ tests; shows passes the 3 MBPP asserts let through."""
+    by_id = {t["task_id"]: t for t in tasks}
+    counts = defaultdict(lambda: {"attempts": 0, "mbpp": 0, "plus": 0, "false_pass": 0})
+    missing = set()
+    for path in paths:
+        rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+        for i, r in enumerate(rows, 1):
+            task = by_id.get(r["task_id"])
+            if task is None:
+                missing.add(r["task_id"])
+                continue
+            plus = run_tests(task, r["code"])[0]
+            c = counts[r["model"], r["setup"]]
+            c["attempts"] += 1
+            c["mbpp"] += r["passed"]
+            c["plus"] += plus
+            c["false_pass"] += r["passed"] and not plus
+            if i % 30 == 0:
+                print(f"{path}: {i}/{len(rows)} re-graded", flush=True)
+    lines = [
+        "# Earlier results re-graded with MBPP+ tests",
+        "",
+        "| Model | Setup | Attempts | Passed MBPP (3 asserts) | Passed MBPP+ | Passed MBPP but fail MBPP+ |",
+        "|---|---|---|---|---|---|",
+    ]
+    for (model, setup), c in sorted(counts.items()):
+        lines.append(f"| {model} | {SETUPS[setup]} | {c['attempts']} | {c['mbpp']} | {c['plus']} | {c['false_pass']} |")
+    if missing:
+        lines += ["", f"Not in MBPP+ (skipped): tasks {sorted(missing)}"]
+    RESULTS.mkdir(exist_ok=True)
+    (RESULTS / "rescore.md").write_text("\n".join(lines))
+    print("\n".join(lines))
 
 
 CURRENT_STEP = {"setup": "loading model"}
 
 
-def run_model(model, setups, runs, limit):
-    tasks = TASKS[:limit]
-    results_path = RESULTS / f"{model}.jsonl"
+def run_model(model, setups, runs, groups, folder):
+    results_path = folder / f"{model}.jsonl"
     finished = done_keys(results_path)
     agent = Agent(MODELS[model])
     for setup in setups:
-        for task in tasks:
+        for group in groups:
+            task_id = group_id(group)
             for run in range(runs):
-                if (model, setup, task["task_id"], run) in finished:
+                if (model, setup, task_id, run) in finished:
                     continue
-                CURRENT_STEP.update(setup=setup, task=task["task_id"], run=run)
-                answer, calls = solve(agent, setup, task, seed=1000 * run + task["task_id"])
+                CURRENT_STEP.update(setup=setup, task=task_id, run=run)
+                seed = 1000 * run + sum(t["task_id"] for t in group)
+                answer, calls = solve(agent, setup, group, seed)
                 code = extract_code(answer)
-                passed, error = run_tests(task, code)
+                results = [run_tests(task, code) for task in group]
+                passed = all(ok for ok, _ in results)
+                errors = [f"{t['task_id']}: {error}" for t, (ok, error) in zip(group, results) if not ok]
                 row = {
                     "model": model,
                     "setup": setup,
-                    "task_id": task["task_id"],
+                    "task_id": task_id,
+                    "subtask_ids": [t["task_id"] for t in group],
+                    "subtasks_passed": [ok for ok, _ in results],
                     "run": run,
                     "passed": passed,
-                    "error": error,
+                    "error": "; ".join(errors) if len(group) > 1 else results[0][1],
                     "prompt_tokens": sum(c["prompt_tokens"] for c in calls),
                     "completion_tokens": sum(c["completion_tokens"] for c in calls),
                     "gpu_seconds": round(sum(c["seconds"] for c in calls), 3),
@@ -370,9 +580,10 @@ def run_model(model, setups, runs, limit):
                 }
                 with results_path.open("a") as out:
                     out.write(json.dumps(row) + "\n")
+                functions = f" ({sum(row['subtasks_passed'])}/{len(group)} functions)" if len(group) > 1 else ""
                 print(
-                    f"{model} {setup} task {task['task_id']} run {run}: "
-                    f"{'PASS' if passed else 'fail'} {row['completion_tokens']} tok {row['gpu_seconds']}s",
+                    f"{model} k={len(group)} {setup} task {task_id} run {run}: "
+                    f"{'PASS' if passed else 'fail'}{functions} {row['completion_tokens']} tok {row['gpu_seconds']}s",
                     flush=True,
                 )
     del agent
@@ -405,18 +616,28 @@ def error_report(model, error):
 
 
 def analyze():
-    rows = load_rows()
-    assert rows, f"no results in {RESULTS}"
-    summary = summarize(rows)
-    present = {model for model, _ in summary}
-    models = [m for m in MODEL_ORDER if m in present] + sorted(present - set(MODEL_ORDER))
-    write_summary(rows, summary, models)
-    print((RESULTS / "summary.md").read_text())
-    try:
-        plot(summary, models)
-        print(f"plots written to {RESULTS}/")
-    except ImportError:
-        print("matplotlib not installed: skipped plots")
+    rows_by_k = {}
+    for folder in sorted(RESULTS.glob("k*"), key=lambda f: int(f.name[1:]) if f.name[1:].isdigit() else 0):
+        rows = load_rows(folder)
+        if not rows:
+            continue
+        rows_by_k[int(folder.name[1:])] = rows
+        summary = summarize(rows)
+        models = ordered_models({model for model, _ in summary})
+        write_summary(rows, summary, models, folder)
+        print((folder / "summary.md").read_text())
+        try:
+            plot(summary, models, folder)
+        except ImportError:
+            print("matplotlib not installed: skipped plots")
+    assert rows_by_k, f"no results in {RESULTS}/k*/"
+    if 1 in rows_by_k and len(rows_by_k) > 1:
+        try:
+            write_scaling(scaling_table(rows_by_k))
+        except ImportError:
+            print("matplotlib not installed: skipped scaling plot")
+        print((RESULTS / "scaling.md").read_text())
+    print(f"summaries and plots written under {RESULTS}/")
 
 
 def main():
@@ -424,22 +645,39 @@ def main():
     parser.add_argument("--models", default="qwen-coder,qwen3")
     parser.add_argument("--setups", default="A,B,C")
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--limit", type=int, default=20, help="pool size: the first N MBPP+ test-split tasks")
+    parser.add_argument("--k", type=int, default=1, help="functions per task; 1 = plain MBPP+ tasks")
+    parser.add_argument("--composites", type=int, default=20, help="number of composite tasks when k > 1")
     parser.add_argument("--selfcheck", action="store_true")
+    parser.add_argument("--rescore", nargs="+", metavar="JSONL")
     parser.add_argument("--analyze-only", action="store_true")
     args = parser.parse_args()
 
-    if args.selfcheck:
-        selfcheck(TASKS)
-        assert abs(mcnemar_exact(0, 6) - 0.03125) < 1e-9 and mcnemar_exact(3, 3) == 1.0
-        return
-    RESULTS.mkdir(exist_ok=True)
+    CURRENT_STEP["setup"] = "loading MBPP+"
+    try:
+        tasks = load_mbpp_plus()
+        pool = tasks[: args.limit]
+        if args.selfcheck:
+            CURRENT_STEP["setup"] = "selfcheck"
+            return selfcheck(pool, args.composites)
+        if args.rescore:
+            CURRENT_STEP["setup"] = "rescore"
+            return rescore(args.rescore, tasks)
+        folder = RESULTS / f"k{args.k}"
+        folder.mkdir(parents=True, exist_ok=True)
+        if not args.analyze_only:
+            CURRENT_STEP["setup"] = f"building k={args.k} tasks"
+            groups = task_groups(pool, args.k, args.composites)
+    except Exception as error:
+        error_report("setup", error)
+        sys.exit(1)
+
     if not args.analyze_only:
         for model in args.models.split(","):
             CURRENT_STEP.clear()
             CURRENT_STEP["setup"] = "loading model"
             try:
-                run_model(model, args.setups.split(","), args.runs, args.limit)
+                run_model(model, args.setups.split(","), args.runs, groups, folder)
             except Exception as error:
                 error_report(model, error)
                 print(f"SKIPPED {model}; continuing with the next model", flush=True)
