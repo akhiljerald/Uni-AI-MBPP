@@ -4,3 +4,9 @@
 !python run_all.py
 !python run_all.py --k 2
 !python run_all.py --k 3
+
+!cd /content/agent-team-mbpp && zip -qr results.zip results mbppplus.json
+from google.colab import files; files.download('/content/agent-team-mbpp/results.zip')
+
+!cd /content/agent-team-mbpp && unzip -oq results.zip
+!cd /content/agent-team-mbpp && pip install -q datasets && python run_all.py --k 2

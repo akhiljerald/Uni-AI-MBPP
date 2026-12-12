@@ -19,6 +19,9 @@ for k MBPP+ functions in one module and passes only if every one of them passes 
 Writes results/k<k>/<model>.jsonl (resumable), results/k<k>/summary.md + plots, and, once k=1 and a
 larger k are done, results/scaling.md + scaling.png. Needs: torch with CUDA, transformers>=4.56,
 datasets, matplotlib.
+
+Attempts are generated in batches (--batch, default 16) because one answer at a time leaves the GPU
+mostly idle. Each batch shares one seed, and GPU seconds per attempt are the batch time split evenly.
 """
 
 import argparse
@@ -32,6 +35,7 @@ import tempfile
 import time
 import traceback
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from math import comb, prod
 from pathlib import Path
 
@@ -199,33 +203,55 @@ def run_tests(task, code):
 
 
 class Agent:
-    """One chat call to the local model; reports tokens and GPU seconds."""
+    """Batched chat calls to the local model; reports tokens and GPU seconds per answer."""
 
     def __init__(self, model_id):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.torch = torch
-        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        if torch.cuda.get_device_capability()[0] >= 8:
             dtype = torch.bfloat16
         elif "gemma" in model_id:
-            dtype = torch.float32  # Gemma 3 overflows in float16 (V100 has no bfloat16)
+            dtype = torch.float32  # Gemma 3 overflows in float16
         else:
-            dtype = torch.float16
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+            dtype = torch.float16  # T4 and V100 only emulate bfloat16, which is slower
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, device_map="cuda")
         self.model.eval()
+        eos = self.model.generation_config.eos_token_id
+        self.stop_ids = set(eos if isinstance(eos, list) else [eos]) | {self.tokenizer.pad_token_id}
 
-    def ask(self, system, user, max_new_tokens, seed):
+    def ask(self, system, users, max_new_tokens, seed):
+        """One answer per prompt in `users`; halves the batch and retries when the GPU runs out of memory."""
+        try:
+            return self.generate(system, users, max_new_tokens, seed)
+        except self.torch.cuda.OutOfMemoryError:
+            if len(users) == 1:
+                raise
+            self.torch.cuda.empty_cache()
+            half = len(users) // 2
+            return self.ask(system, users[:half], max_new_tokens, seed) + self.ask(system, users[half:], max_new_tokens, seed + 1)
+
+    def generate(self, system, users, max_new_tokens, seed):
         from transformers import set_seed
 
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         # enable_thinking=False turns off Qwen3's hidden reasoning; other templates ignore it.
-        inputs = self.tokenizer.apply_chat_template(
-            messages, add_generation_prompt=True, enable_thinking=False, return_tensors="pt", return_dict=True
-        ).to(self.model.device)
+        texts = [
+            self.tokenizer.apply_chat_template(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                add_generation_prompt=True,
+                enable_thinking=False,
+                tokenize=False,
+            )
+            for user in users
+        ]
+        # The chat template already wrote any BOS token into the text.
+        inputs = self.tokenizer(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(self.model.device)
         set_seed(seed)
-        self.torch.cuda.synchronize()
+        self.synchronize()
         started = time.perf_counter()
         with self.torch.no_grad():
             output = self.model.generate(
@@ -234,28 +260,32 @@ class Agent:
                 do_sample=True,
                 temperature=TEMPERATURE,
                 top_p=TOP_P,
-                pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
+                pad_token_id=self.tokenizer.pad_token_id,
             )
-        self.torch.cuda.synchronize()
-        seconds = time.perf_counter() - started
-        prompt_tokens = inputs["input_ids"].shape[1]
-        new_tokens = output[0][prompt_tokens:]
-        text = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
-        return {"text": text, "prompt_tokens": prompt_tokens, "completion_tokens": len(new_tokens), "seconds": seconds}
+        self.synchronize()
+        seconds = (time.perf_counter() - started) / len(users)
+        answers = []
+        for prompt_tokens, row in zip(inputs["attention_mask"].sum(dim=1).tolist(), output[:, inputs["input_ids"].shape[1] :].tolist()):
+            length = next((i + 1 for i, token in enumerate(row) if token in self.stop_ids), len(row))
+            text = self.tokenizer.decode(row[:length], skip_special_tokens=True)
+            answers.append({"text": text, "prompt_tokens": prompt_tokens, "completion_tokens": length, "seconds": seconds})
+        return answers
+
+    def synchronize(self):
+        if self.model.device.type == "cuda":
+            self.torch.cuda.synchronize()
 
 
-def solve(agent, setup, group, seed):
-    """Returns the final answer text and the list of model calls it took. Token budgets grow with k."""
-    k = len(group)
+def solve(agent, setup, groups, seed):
+    """Model calls for a batch of tasks of equal size k: one list of calls per task, last call holds the code."""
+    k = len(groups[0])
     if setup == "A":
-        calls = [agent.ask(CODER_SYSTEM, prompt_single_agent(group), 512 * k, seed)]
-    elif setup == "B":
-        calls = [agent.ask(CODER_SYSTEM, prompt_plan_then_code(group), 896 * k, seed)]
-    else:
-        plan = agent.ask(PLANNER_SYSTEM, prompt_planner(group), 384 * k, seed)
-        code = agent.ask(CODER_SYSTEM, prompt_coder(group, plan["text"]), 512 * k, seed + 1)
-        calls = [plan, code]
-    return calls[-1]["text"], calls
+        return [[reply] for reply in agent.ask(CODER_SYSTEM, [prompt_single_agent(g) for g in groups], 512 * k, seed)]
+    if setup == "B":
+        return [[reply] for reply in agent.ask(CODER_SYSTEM, [prompt_plan_then_code(g) for g in groups], 896 * k, seed)]
+    plans = agent.ask(PLANNER_SYSTEM, [prompt_planner(g) for g in groups], 384 * k, seed)
+    codes = agent.ask(CODER_SYSTEM, [prompt_coder(g, p["text"]) for g, p in zip(groups, plans)], 512 * k, seed + 1)
+    return [[plan, code] for plan, code in zip(plans, codes)]
 
 
 def done_keys(results_path):
@@ -330,7 +360,7 @@ def summarize(rows):
 
 
 def paired(rows, model, first, second):
-    """Discordant (task, run) pairs; the same task and run index share a seed across setups."""
+    """Discordant (task, run) pairs: attempts of two setups on the same task and run index."""
     outcome = {(r["setup"], r["task_id"], r["run"]): r["passed"] for r in rows if r["model"] == model}
     keys = [(t, run) for (s, t, run) in outcome if s == first and (second, t, run) in outcome]
     only_first = sum(outcome[first, t, run] and not outcome[second, t, run] for t, run in keys)
@@ -546,21 +576,32 @@ def rescore(paths, tasks):
 CURRENT_STEP = {"setup": "loading model"}
 
 
-def run_model(model, setups, runs, groups, folder):
+def grade(batch, codes):
+    """MBPP+ results per attempt and function; tests run in parallel, each in its own subprocess."""
+    jobs = [(i, task, code) for i, ((group, _), code) in enumerate(zip(batch, codes)) for task in group]
+    with ThreadPoolExecutor() as pool:
+        outcomes = list(pool.map(lambda job: run_tests(job[1], job[2]), jobs))
+    results = [[] for _ in batch]
+    for (i, _, _), outcome in zip(jobs, outcomes):
+        results[i].append(outcome)
+    return results
+
+
+def run_model(model, setups, runs, groups, folder, batch_size):
     results_path = folder / f"{model}.jsonl"
     finished = done_keys(results_path)
     agent = Agent(MODELS[model])
     for setup in setups:
-        for group in groups:
-            task_id = group_id(group)
-            for run in range(runs):
-                if (model, setup, task_id, run) in finished:
-                    continue
-                CURRENT_STEP.update(setup=setup, task=task_id, run=run)
-                seed = 1000 * run + sum(t["task_id"] for t in group)
-                answer, calls = solve(agent, setup, group, seed)
-                code = extract_code(answer)
-                results = [run_tests(task, code) for task in group]
+        pending = [(g, run) for g in groups for run in range(runs) if (model, setup, group_id(g), run) not in finished]
+        for start in range(0, len(pending), batch_size):
+            batch = pending[start : start + batch_size]
+            first_group, first_run = batch[0]
+            CURRENT_STEP.update(setup=setup, task=group_id(first_group), run=first_run, batch=len(batch))
+            seed = 1000 * first_run + sum(t["task_id"] for t in first_group)
+            all_calls = solve(agent, setup, [group for group, _ in batch], seed)
+            codes = [extract_code(calls[-1]["text"]) for calls in all_calls]
+            for (group, run), calls, code, results in zip(batch, all_calls, codes, grade(batch, codes)):
+                task_id = group_id(group)
                 passed = all(ok for ok, _ in results)
                 errors = [f"{t['task_id']}: {error}" for t, (ok, error) in zip(group, results) if not ok]
                 row = {
@@ -648,6 +689,7 @@ def main():
     parser.add_argument("--limit", type=int, default=20, help="pool size: the first N MBPP+ test-split tasks")
     parser.add_argument("--k", type=int, default=1, help="functions per task; 1 = plain MBPP+ tasks")
     parser.add_argument("--composites", type=int, default=20, help="number of composite tasks when k > 1")
+    parser.add_argument("--batch", type=int, default=16, help="attempts generated together on the GPU")
     parser.add_argument("--selfcheck", action="store_true")
     parser.add_argument("--rescore", nargs="+", metavar="JSONL")
     parser.add_argument("--analyze-only", action="store_true")
@@ -677,7 +719,7 @@ def main():
             CURRENT_STEP.clear()
             CURRENT_STEP["setup"] = "loading model"
             try:
-                run_model(model, args.setups.split(","), args.runs, groups, folder)
+                run_model(model, args.setups.split(","), args.runs, groups, folder, args.batch)
             except Exception as error:
                 error_report(model, error)
                 print(f"SKIPPED {model}; continuing with the next model", flush=True)
