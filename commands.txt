@@ -1,2 +1,38 @@
-!pip install -q datasets
-!python run_all.py --k 1,2,3,5 --results <your folder>
+# One Colab cell runs the whole plan. Before pasting:
+#   1. Runtime > Change runtime type > the biggest GPU available (A100 80 GB or G4 runs everything; A100 40 GB
+#      runs everything up to 14B and lists the 32B models as "need a bigger GPU" at the end).
+#   2. Put the latest code of this repo into /content/agent-team-mbpp, the way you usually do.
+#   3. Fill in the two folders below. Both must already exist: the run stops at once otherwise.
+# Paste the same cell again in any later session (another account, another GPU): it continues where the last
+# run stopped. BUDGET_MINUTES is how long this session may spend; it stops cleanly when that is used up.
+
+MBPP_DIR = "<folder that already holds your MBPP+ results k1..k5>"
+HE_DIR = "<new, empty folder for the HumanEval+ results>"
+BUDGET_MINUTES = 240
+%cd /content/agent-team-mbpp
+!pip install -q datasets vllm
+!python run_plan.py "{MBPP_DIR}" "{HE_DIR}" {BUDGET_MINUTES}
+
+
+# What run_plan.py does, in this order, with only the models that fit the GPU:
+#   0. self-checks for MBPP+ and HumanEval+ (downloads both)
+#   1. Qwen2.5-Coder 0.5B, 1.5B, 3B, 7B, 14B, 32B on MBPP+, all test tasks at k=1, composites at k=2,3
+#   2. the same models on HumanEval+, all 164 tasks, k=1
+#   3. Qwen3 0.6B, 1.7B, 4B, 8B, 14B, 32B on MBPP+, k=1,2,3
+#   4. Qwen3 8B with thinking on, MBPP+, k=1,2
+#   5. summaries and report.html in both folders
+
+
+# ==== Same runs on Elwetritsch (when Colab credits run out) ====
+# Copy your results folders into the project folder as results/ and results-humaneval/ first.
+#
+# ./setup.sh qwen-coder-0.5b,qwen-coder,qwen-coder-3b,qwen-coder-7b,qwen-coder-14b,qwen3,qwen3-1.7b,qwen3-4b,qwen3-8b
+# sbatch job.sh --models qwen-coder --limit 2 --runs 1 --results results                     # smoke test
+# sbatch job.sh --models qwen-coder-0.5b --limit all --k 1,2,3 --results results
+# sbatch job.sh --models qwen-coder-3b --limit all --k 1,2,3 --results results
+# sbatch job.sh --models qwen-coder-7b --limit all --k 1,2,3 --results results
+# sbatch --gres=gpu:v100:2 job.sh --models qwen-coder-14b --gpus 2 --limit all --k 1,2,3 --results results
+# sbatch job.sh --dataset humaneval --models qwen-coder-7b --limit all --k 1 --results results-humaneval
+# sbatch job.sh --models qwen3-8b --limit all --k 1,2,3 --results results
+# sbatch job.sh --models qwen3-8b-think --limit all --k 1,2 --results results
+# A job that hits its 8-hour limit loses nothing: submit the same line again.
