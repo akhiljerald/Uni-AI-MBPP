@@ -1,9 +1,10 @@
 """Single agent vs. agent team on MBPP+ or HumanEval+, alone (k=1) or merged into composite tasks of k functions.
 
-Setups (same model, same task text in every prompt):
-  A  single agent: task -> code
-  B  one agent plans, then codes, in a single answer
-  C  planner agent writes the plan, a separate coder agent writes the code
+Setups (same model, same task text in every prompt), one module each in setups/:
+  A  setups/a_single_agent.py    single agent: task -> code
+  B  setups/b_plan_then_code.py  one agent plans, then codes, in a single answer
+  C  setups/c_planner_coder.py   planner agent writes the plan, a separate coder agent writes the code
+This file loads the tasks and the model, runs the setups, grades the code and analyses the results.
 
 Tasks come from EvalPlus: MBPP+ (the hand-verified sanitized MBPP problems with many more hidden tests) or
 HumanEval+. MBPP+ prompts show MBPP's 3 example asserts; HumanEval+ prompts show the function signature and
@@ -48,6 +49,9 @@ from concurrent.futures import ThreadPoolExecutor
 from math import comb, prod
 from pathlib import Path
 
+from setups import SOLVERS
+from setups.common import THINKING_TOKENS
+
 RESULTS = Path("results")
 DATASETS = {  # local copies of the Hugging Face datasets, made on first use
     "mbpp": ("evalplus/mbppplus", Path("mbppplus.json")),
@@ -75,7 +79,6 @@ MODELS = {
     "llama": ("meta-llama/Llama-3.2-1B-Instruct", "Llama 3.2", 1),
     "gemma": ("google/gemma-3-1b-it", "Gemma 3", 1),
 }
-THINKING_TOKENS = 4096  # extra output budget per call when thinking is on; a cut-off thought yields no code
 
 
 def model_spec(name):
@@ -92,11 +95,6 @@ def model_spec(name):
 TEMPERATURE = 0.7  # sampling, so the 3 runs can differ and variance is measurable
 TOP_P = 0.95
 TEST_TIMEOUT_SECONDS = 20  # per function; MBPP+ runs many more inputs than MBPP's 3 asserts
-
-CODER_SYSTEM = "You are an expert Python programmer."
-PLANNER_SYSTEM = "You are a software architect. You write plans, you never write code."
-CODE_ONLY = "Reply with a single ```python code block and nothing else."
-
 
 def load_tasks(dataset):
     """Test tasks of either dataset in one shape: task_id, dataset, prompt, test_list (example asserts shown
@@ -182,52 +180,6 @@ def task_groups(pool, composite_pool, k, count):
 
 def group_id(group):
     return group[0]["task_id"] if len(group) == 1 else "+".join(str(t["task_id"]) for t in group)
-
-
-def describe(task):
-    if task["dataset"] == "humaneval":
-        return f"Complete this Python function:\n```python\n{task['prompt'].strip()}\n```\n"
-    tests = "\n".join(task["test_list"])
-    return f"{task['prompt']}\nYour code should pass these tests:\n{tests}\n"
-
-
-def task_text(group):
-    if len(group) == 1:
-        return describe(group[0])
-    parts = [f"Write a Python module with the following {len(group)} functions.\n"]
-    parts += [f"Function {i}: {describe(task)}" for i, task in enumerate(group, 1)]
-    return "\n".join(parts)
-
-
-def deliverable(group):
-    return "the Python function" if len(group) == 1 else f"all {len(group)} Python functions in one module"
-
-
-def plan_instruction(group):
-    steps = "at most 5 numbered steps" if len(group) == 1 else "at most 5 numbered steps per function"
-    return f"write a short step-by-step plan ({steps})"
-
-
-def prompt_single_agent(group):
-    return task_text(group) + f"\nWrite {deliverable(group)}. {CODE_ONLY}"
-
-
-def prompt_plan_then_code(group):
-    return (
-        task_text(group)
-        + f"\nFirst {plan_instruction(group)}. Then write {deliverable(group)} in a single ```python code block."
-    )
-
-
-def prompt_planner(group):
-    return task_text(group) + f"\nOnly {plan_instruction(group)} for solving this. Do not write any code."
-
-
-def prompt_coder(group, plan):
-    return (
-        task_text(group)
-        + f"\nA planner wrote this plan:\n{plan.strip()}\n\nFollow the plan and write {deliverable(group)}. {CODE_ONLY}"
-    )
 
 
 def extract_code(answer):
@@ -407,19 +359,6 @@ class VLLMAgent:
 
 
 BACKENDS = {"hf": Agent, "vllm": VLLMAgent}
-
-
-def solve(agent, setup, groups, seed):
-    """Model calls for a batch of tasks of equal size k: one list of calls per task, last call holds the code."""
-    k = len(groups[0])
-    extra = THINKING_TOKENS if agent.thinking else 0
-    if setup == "A":
-        return [[r] for r in agent.ask(CODER_SYSTEM, [prompt_single_agent(g) for g in groups], 512 * k + extra, seed)]
-    if setup == "B":
-        return [[r] for r in agent.ask(CODER_SYSTEM, [prompt_plan_then_code(g) for g in groups], 896 * k + extra, seed)]
-    plans = agent.ask(PLANNER_SYSTEM, [prompt_planner(g) for g in groups], 384 * k + extra, seed)
-    codes = agent.ask(CODER_SYSTEM, [prompt_coder(g, p["text"]) for g, p in zip(groups, plans)], 512 * k + extra, seed + 1)
-    return [[plan, code] for plan, code in zip(plans, codes)]
 
 
 def done_keys(results_path):
@@ -810,7 +749,7 @@ def run_model(model, setups, runs, groups, folder, batch_size):
             first_group, first_run = batch[0]
             CURRENT_STEP.update(setup=setup, task=group_id(first_group), run=first_run, batch=len(batch))
             seed = 1000 * first_run + sum(t["task_id"] for t in first_group)
-            all_calls = solve(agent, setup, [group for group, _ in batch], seed)
+            all_calls = SOLVERS[setup](agent, [group for group, _ in batch], seed)
             codes = [extract_code(calls[-1]["text"]) for calls in all_calls]
             for (group, run), calls, code, results in zip(batch, all_calls, codes, grade(batch, codes)):
                 task_id = group_id(group)

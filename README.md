@@ -6,6 +6,21 @@ Three setups, same model, same tasks, each run 3 times with sampling (temperatur
 - **B · plan, then code:** one agent writes a plan and then the code in one answer
 - **C · planner + coder:** a planner agent writes the plan; a separate coder agent writes the code
 
+Code layout:
+
+| File | Role |
+|---|---|
+| `setups/a_single_agent.py` | Setup A |
+| `setups/b_plan_then_code.py` | Setup B |
+| `setups/c_planner_coder.py` | Setup C |
+| `setups/common.py` | What the setups share: system prompts and how a task is shown |
+| `run_all.py` | Loads tasks and model, runs the setups (3 runs each), grades the code, analyses the results |
+| `report.py` | Offline HTML report of a results folder |
+| `run_plan.py`, `rebuild_from_log.py`, `setup.sh`, `job.sh` | Running the extensions, recovering logs, the cluster |
+
+The required experiment (4 models × 3 setups × 20 MBPP+ tasks × 3 runs) is the first block of `commands.txt`.
+Run one setup alone with `--setups A` (or B, C).
+
 Three axes on top of the setups:
 
 - **Task size k:** composite tasks of k functions (`--k 1,2,3,5`).
