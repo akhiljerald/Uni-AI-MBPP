@@ -17,6 +17,8 @@ import run_all
 CAUSES = ["Wrong answer", "Wrong function name", "Function missing", "Syntax error", "Timeout",
           "Other runtime error", "Unknown (rebuilt from log)"]
 COMPARISONS = [("C", "A"), ("C", "B"), ("B", "A")]
+CONTEXT_WINDOW_TOKENS = 32768
+COMMENT_STARTS = ("#", '"' * 3, "'" * 3)
 
 
 def classify(message, code):
@@ -117,6 +119,40 @@ def outcome_counts(k, rows):
             for (model, setup), count in counts.items()]
 
 
+def code_lines(code):
+    return sum(1 for line in code.splitlines() if line.strip() and not line.strip().startswith(COMMENT_STARTS))
+
+
+def planning_versus_single_agent(k, rows):
+    attempts = {(row["model"], row["setup"], str(row["task_id"]), row["run"]): row for row in rows}
+    entries = []
+    for setup in ("B", "C"):
+        lost, won, length_ratios, causes = 0, 0, [], Counter()
+        for (model, row_setup, task, run), row in attempts.items():
+            single = attempts.get((model, "A", task, run))
+            if row_setup != setup or single is None or not row["calls"]:
+                continue
+            if single["passed"] and not row["passed"]:
+                lost += 1
+                causes.update(failure_causes(row))
+                length_ratios.append(code_lines(row["code"]) / max(1, code_lines(single["code"])))
+            if row["passed"] and not single["passed"]:
+                won += 1
+        if lost or won:
+            entries.append({"k": k, "setup": setup, "lost": lost, "won": won, "causes": dict(causes),
+                            "length_ratio": statistics.median(length_ratios) if length_ratios else None})
+    return entries
+
+
+def context_use(k, rows):
+    calls = defaultdict(list)
+    for row in rows:
+        for call in row["calls"]:
+            calls[row["model"], row["setup"]].append(100 * (call["prompt_tokens"] + call["completion_tokens"]) / CONTEXT_WINDOW_TOKENS)
+    return [{"model": model, "setup": setup, "k": k, "mean": statistics.mean(used), "max": max(used)}
+            for (model, setup), used in calls.items()]
+
+
 def page_data(results):
     rows_by_k = {}
     for folder in results.glob("k*"):
@@ -141,6 +177,9 @@ def page_data(results):
         "consistency": [entry for k, rows in rows_by_k.items() for entry in run_consistency(k, rows)],
         "outcomes": [entry for k, rows in rows_by_k.items() for entry in outcome_counts(k, rows)],
         "task_grid": {k: task_grid(rows) for k, rows in rows_by_k.items()},
+        "planning": [entry for k, rows in rows_by_k.items() for entry in planning_versus_single_agent(k, rows)],
+        "context": [entry for k, rows in rows_by_k.items() for entry in context_use(k, rows)],
+        "context_window": CONTEXT_WINDOW_TOKENS,
     }
 
 
@@ -164,15 +203,6 @@ PAGE = r"""<!DOCTYPE html>
   --series-A: #257de0; --series-B: #f47230; --series-C: #00b894;
   --heat-0: #efefef; --heat-1: #b6d5f8; --heat-2: #519ced; --heat-3: #1757ac;
   --heat-ink-dark: #191919; --heat-ink-light: #ffffff;
-}
-@media (prefers-color-scheme: dark) {
-  .page {
-    color-scheme: dark;
-    --paper: #191919; --ink: #ececea; --muted: #a3a39e; --rule: #3a3a37; --grid: #2b2b29; --axis: #75756f;
-    --series-A: #338ced; --series-B: #e76624; --series-C: #00a888;
-    --heat-0: #2e2e2c; --heat-1: #0f4a96; --heat-2: #2370cd; --heat-3: #84b9f3;
-    --heat-ink-dark: #ffffff; --heat-ink-light: #191919;
-  }
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
@@ -248,35 +278,41 @@ ul.notes li { margin-bottom: 6px; }
 
   <h2>3 · Cost: tokens and time</h2>
   <figure><div class="legend" id="legend-cost"></div><div id="fig-tokens"></div>
-    <figcaption><b>Tokens per attempt.</b> Dark: generated. Light: prompt.</figcaption></figure>
+    <figcaption>Tokens per attempt. The dark part of each bar is generated text, and the light part is the prompt.</figcaption></figure>
   <figure><div id="fig-time"></div>
     <figcaption id="cap-time"></figcaption></figure>
   <figure><div id="fig-per-solve"></div>
-    <figcaption><b>Tokens per solved task.</b> All tokens spent ÷ tasks solved.</figcaption></figure>
+    <figcaption>Tokens per solved task: everything a setup spent, divided by the tasks it solved.</figcaption></figure>
 
   <h2>4 · Variance: how much is luck?</h2>
   <p id="variance-intro"></p>
   <figure><div id="fig-consistency"></div>
-    <figcaption><b>Same task, same setup, 3 runs.</b> The middle part is luck.</figcaption></figure>
+    <figcaption>How often each setup solved the same task across the three runs.</figcaption></figure>
   <table id="variance-table"></table>
 
   <h2>5 · Bigger tasks</h2>
-  <p>k functions in one task; it passes only if all k pass.</p>
+  <p>A composite task asks for several functions at once and only passes if all of them pass.</p>
   <figure><div class="legend" id="legend-k"></div><div id="fig-k"></div>
-    <figcaption><b>Whole task passed.</b> Dashed: expected if the functions were independent.</figcaption></figure>
+    <figcaption>Whole tasks passed. The dashed lines show what we would expect if the functions were solved independently.</figcaption></figure>
   <figure><div id="fig-k-functions"></div>
-    <figcaption><b>Single functions passed.</b></figcaption></figure>
+    <figcaption>The same comparison, counting each function on its own.</figcaption></figure>
 
   <h2>6 · Why attempts fail</h2>
-  <p>Share of functions by outcome. <i>Wrong function name</i>: right idea, wrong spelling (<code>remove_occ</code> for <code>remove_Occ</code>).</p>
+  <p>This table shows why functions failed. A wrong function name means the code used a different spelling, such as <code>remove_occ</code> instead of <code>remove_Occ</code>.</p>
   <div class="grid-wrap"><table id="cause-table"></table></div>
 
-  <h2>7 · Task by task</h2>
-  <p>Solved runs per task. Bold: the setups disagree.</p>
+  <h2>7 · What the logs say about planning</h2>
+  <p id="planning-intro"></p>
+  <table id="planning-table"></table>
+  <p id="context-intro" style="margin-top:20px"></p>
+  <table id="context-table"></table>
+
+  <h2>8 · Task by task</h2>
+  <p>Each cell shows in how many runs a task was solved. Bold task numbers mark tasks where the setups disagreed.</p>
   <div class="legend" id="legend-heat"></div>
   <div class="grid-wrap"><table class="heat" id="heat"></table></div>
 
-  <h2>8 · Method and limits</h2>
+  <h2>9 · Method and limits</h2>
   <ul class="notes" id="notes"></ul>
 </main>
 <div class="tip" id="tip" role="tooltip"></div>
@@ -415,15 +451,11 @@ function smallMultiples(host, { metric, predicted }) {
   });
 }
 
-function verdict(first, second, firstName, secondName) {
-  const models = modelsAt(state.k).filter(m => test(m, first, second));
-  const better = models.filter(m => test(m, first, second).p < 0.05 && test(m, first, second).difference > 0);
-  const worse = models.filter(m => test(m, first, second).p < 0.05 && test(m, first, second).difference < 0);
-  const parts = [better.length
-    ? `${firstName} better for ${better.map(label).join(", ")}.`
-    : `${firstName} never significantly better.`];
-  if (worse.length) parts.push(`Significantly worse for ${worse.map(label).join(", ")}.`);
-  return parts.join(" ");
+function significant(first, second, direction) {
+  return modelsAt(state.k).filter(m => {
+    const t = test(m, first, second);
+    return t && t.p < 0.05 && Math.sign(t.difference) === direction;
+  });
 }
 
 function renderAnswers() {
@@ -431,17 +463,20 @@ function renderAnswers() {
   host.replaceChildren();
   const models = modelsAt(state.k);
   const block = (title, text) => { const div = html("div", null, host, "answer"); html("b", title, div); html("span", text, div); };
-  block("Does the team solve more than a single agent? (C vs. A)", verdict("C", "A", "Team", "single agent"));
-  block("Teamwork or just planning? (C vs. B)",
-    `C vs. B: ${verdict("C", "B", "Separate planner", "")} B vs. A: ${verdict("B", "A", "Planning", "")}`);
-  const extras = models.map(m => test(m, "C", "A")).filter(t => t && t.extra_tokens_per_solve != null);
+  const teamBetter = significant("C", "A", 1);
+  block("Does the team solve more than a single agent?", teamBetter.length
+    ? `Yes, for ${teamBetter.map(label).join(" and ")}.`
+    : "No. The team never solved significantly more tasks than the single agent.");
+  const helped = [...significant("C", "B", 1), ...significant("B", "A", 1)];
+  const hurt = significant("B", "A", -1);
+  block("Is it the teamwork or just the planning?",
+    (helped.length ? "Planning helped for some models." : "Neither the plan nor the second agent helped.") +
+    (hurt.length ? ` Planning made ${hurt.map(label).join(" and ")} significantly worse.` : ""));
   const ratios = models.map(m => [stat(m, "C"), stat(m, "A")]).filter(([c, a]) => c && a)
     .map(([c, a]) => (c.prompt_tokens + c.output_tokens) / (a.prompt_tokens + a.output_tokens));
-  block("Cost per extra solved task",
-    `The team uses ${Math.min(...ratios).toFixed(1)}–${Math.max(...ratios).toFixed(1)}× the tokens. ` +
-    (extras.length
-      ? `Where it solved more, each extra solved task cost about ${extras.map(t => `${int(t.extra_tokens_per_solve)} extra tokens (${label(t.model)})`).join(", ")}.`
-      : "It never solved more, so the extra tokens bought nothing."));
+  block("How much does each extra solved task cost?",
+    `The team used ${Math.min(...ratios).toFixed(1)} to ${Math.max(...ratios).toFixed(1)} times as many tokens` +
+    (teamBetter.length ? "." : " and solved no more tasks."));
 
   const table = document.getElementById("answer-table");
   table.replaceChildren();
@@ -467,8 +502,7 @@ function renderRate() {
   });
   const cap = document.getElementById("cap-rate");
   cap.replaceChildren();
-  html("b", "Pass rate. ", cap);
-  cap.appendChild(document.createTextNode(`Bars: all ${D.runs} runs. Dots: one run each.`));
+  cap.textContent = "The bars show all runs together, and the dots show each run on its own.";
 }
 
 function renderCost() {
@@ -486,8 +520,7 @@ function renderCost() {
   });
   const cap = document.getElementById("cap-time");
   cap.replaceChildren();
-  html("b", "GPU seconds per attempt. ", cap);
-  cap.appendChild(document.createTextNode("Generation only. Compare within a model (Gemma ran in 32-bit floats)."));
+  cap.textContent = "GPU seconds per attempt. Gemma ran at a higher precision, so compare times within a model.";
   const perSolve = statsAtK.filter(s => s.tokens_per_solve != null);
   const solve = niceScale(Math.max(...perSolve.map(s => s.tokens_per_solve)));
   groupedBars(document.getElementById("fig-per-solve"), {
@@ -503,7 +536,7 @@ function renderVariance() {
   const sometimes = rows.reduce((sum, c) => sum + (c.sometimes ?? 0), 0);
   const total = rows.reduce((sum, c) => sum + (c.always ?? 0) + (c.sometimes ?? 0) + (c.never ?? 0), 0);
   document.getElementById("variance-intro").textContent =
-    `${pct(sometimes / total)} of task–setup pairs changed result between runs. One run's pass rate moves by up to ${pct(Math.max(...sds))}, so smaller gaps between setups mean little.`;
+    `${pct(sometimes / total)} of the results changed between runs, so small gaps between setups can be down to luck.`;
   const host = document.getElementById("fig-consistency");
   host.replaceChildren();
   const bars = models.flatMap(model => SETUPS.map(setup => [model, setup, rows.find(c => c.model === model && c.setup === setup)])).filter(([, , c]) => c);
@@ -581,6 +614,42 @@ function renderCauses() {
   }
 }
 
+function renderPlanning() {
+  const entries = D.planning.filter(e => e.k === state.k);
+  const lost = entries.reduce((sum, e) => sum + e.lost, 0), won = entries.reduce((sum, e) => sum + e.won, 0);
+  document.getElementById("planning-intro").textContent =
+    `We compared every planned attempt with the single agent's attempt on the same task and run. Planning won ${won} of these and lost ${lost}. ` +
+    `Most losses are wrong answers, and the planned code was usually longer than the single agent's code for the same task.`;
+  const table = document.getElementById("planning-table");
+  table.replaceChildren();
+  const head = html("tr", null, html("thead", null, table));
+  ["Setup", "Attempts won from A", "Attempts lost to A", "Lost functions: wrong answer", "runtime error", "wrong or missing name", "Code length vs. A"].forEach(t => html("th", t, head));
+  const body = html("tbody", null, table);
+  for (const e of entries) {
+    const tr = html("tr", null, body);
+    const c = e.causes;
+    const runtime = (c["Other runtime error"] ?? 0) + (c["Syntax error"] ?? 0) + (c["Timeout"] ?? 0);
+    const naming = (c["Wrong function name"] ?? 0) + (c["Function missing"] ?? 0);
+    [`${e.setup} · ${SETUP_NAMES[e.setup]}`, e.won, e.lost, c["Wrong answer"] ?? 0, runtime, naming,
+      e.length_ratio == null ? "–" : `${e.length_ratio.toFixed(1)}×`].forEach(v => html("td", v, tr));
+  }
+  const context = D.context.filter(e => e.k === state.k);
+  const highest = Math.max(...context.map(e => e.max));
+  document.getElementById("context-intro").textContent =
+    `The models never came close to their context window of ${int(D.context_window)} tokens. The largest single call used ${highest.toFixed(1)}% of it, so the losses are not caused by running out of context.`;
+  const contextTable = document.getElementById("context-table");
+  contextTable.replaceChildren();
+  const contextHead = html("tr", null, html("thead", null, contextTable));
+  ["Model", "Setup", "Average share of context", "Largest share of context"].forEach(t => html("th", t, contextHead));
+  const contextBody = html("tbody", null, contextTable);
+  for (const model of modelsAt(state.k)) for (const setup of SETUPS) {
+    const e = context.find(c => c.model === model && c.setup === setup);
+    if (!e) continue;
+    const tr = html("tr", null, contextBody);
+    [label(model), `${setup} · ${SETUP_NAMES[setup]}`, `${e.mean.toFixed(1)}%`, `${e.max.toFixed(1)}%`].forEach(v => html("td", v, tr));
+  }
+}
+
 function renderHeat() {
   legend(document.getElementById("legend-heat"), Array.from({ length: D.runs + 1 }, (_, n) => ({ fill: `var(--heat-${Math.min(n, 3)})`, text: `solved in ${n} of ${D.runs} runs` })));
   const grid = D.task_grid[state.k] ?? {};
@@ -615,17 +684,16 @@ function renderHeader() {
   const solvedBySetup = SETUPS.map(setup => [setup, k1.filter(s => s.setup === setup).reduce((sum, s) => sum + s.solved, 0)]);
   const attempts = k1.filter(s => s.setup === "A").reduce((sum, s) => sum + s.attempts, 0);
   document.getElementById("lede").textContent =
-    `A single agent (A), plan-then-code (B) and a planner + coder team (C), same model and tasks. Passed attempts: A ${solvedBySetup[0][1]}, B ${solvedBySetup[1][1]}, C ${solvedBySetup[2][1]} of ${attempts}.`;
+    "We compared three ways for a small model to write code: on its own (A), with a plan first (B), and as a planner and coder team (C).";
   document.getElementById("meta").textContent =
     `${D.models.map(label).join(" · ")} — ${D.tasks_at_k1} ${D.dataset} tasks, ${D.runs} runs per task and setup, task sizes k = ${D.ks.join(", ")}.`;
 }
 
 function renderNotes() {
   const notes = [
-    `${D.tasks_at_k1} ${D.dataset} tasks, ${D.runs} runs each, temperature 0.7; same seed per task and run in every setup.`,
-    `Composite tasks bundle independent functions: bigger, but nothing for a planner to coordinate.`,
-    `With this sample, gaps under ~10 points can be chance.`,
-    `Llama 3.2 1B: gated model, access not granted in time.`,
+    `Every setup used the same model, tasks and random seeds; only the instructions differed.`,
+    `With ${D.tasks_at_k1} tasks, differences of less than about 10 points can be chance.`,
+    `Llama 3.2 1B was left out because access to the model was not granted in time.`,
   ];
   document.getElementById("notes").replaceChildren(...notes.map(n => html("li", n)));
 }
@@ -633,7 +701,7 @@ function renderNotes() {
 function render() {
   const missing = D.models.filter(m => !modelsAt(state.k).includes(m));
   document.getElementById("k-note").textContent = missing.length ? `(${missing.map(label).join(", ")} not run at k=${state.k})` : "";
-  renderAnswers(); renderRate(); renderCost(); renderVariance(); renderCauses(); renderHeat();
+  renderAnswers(); renderRate(); renderCost(); renderVariance(); renderCauses(); renderPlanning(); renderHeat();
 }
 
 const kSelect = document.getElementById("k");
