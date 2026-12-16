@@ -83,9 +83,6 @@ ul.notes li { margin-bottom: 6px; }
   </div>
 
   <h2>1 · The three questions</h2>
-  <p>Each setup ran on the same tasks with the same random seeds, so every attempt has a partner in the other
-    setups. The p-value comes from an exact McNemar test on those pairs: it only looks at attempts where one setup
-    solved the task and the other did not.</p>
   <div id="answers"></div>
   <table id="answer-table"></table>
 
@@ -97,41 +94,32 @@ ul.notes li { margin-bottom: 6px; }
   </figure>
 
   <h2>3 · Cost: tokens and time</h2>
-  <p>Planning is not free. These figures show what each setup spends per attempt, and what one solved task costs
-    once failures are paid for too.</p>
   <figure><div class="legend" id="legend-cost"></div><div id="fig-tokens"></div>
-    <figcaption><b>Tokens per attempt.</b> Dark part: tokens the model generated. Light part: prompt tokens it read.
-      Setup C pays for two prompts.</figcaption></figure>
+    <figcaption><b>Tokens per attempt.</b> Dark: generated. Light: prompt.</figcaption></figure>
   <figure><div id="fig-time"></div>
     <figcaption id="cap-time"></figcaption></figure>
   <figure><div id="fig-per-solve"></div>
-    <figcaption><b>Tokens per solved task</b> (all tokens spent divided by tasks solved). The real price of a
-      solution: an expensive setup that also fails more often pays twice.</figcaption></figure>
+    <figcaption><b>Tokens per solved task.</b> All tokens spent ÷ tasks solved.</figcaption></figure>
 
   <h2>4 · Variance: how much is luck?</h2>
   <p id="variance-intro"></p>
   <figure><div id="fig-consistency"></div>
-    <figcaption><b>How often a task gives the same result.</b> For every task and setup: solved in all runs, in
-      some runs, or in none. The middle part is where sampling luck decides the outcome.</figcaption></figure>
+    <figcaption><b>Same task, same setup, 3 runs.</b> The middle part is luck.</figcaption></figure>
   <table id="variance-table"></table>
 
   <h2>5 · Bigger tasks</h2>
-  <p>A composite task asks for k functions in one module and passes only if every function passes. If a separate
-    planner helped with larger tasks, the C line would fall more slowly than the A line.</p>
+  <p>k functions in one task; it passes only if all k pass.</p>
   <figure><div class="legend" id="legend-k"></div><div id="fig-k"></div>
-    <figcaption><b>Whole task passed, by task size.</b> Dashed: what k=1 predicts if the k functions were solved
-      independently. Solid below dashed means combining functions costs extra.</figcaption></figure>
+    <figcaption><b>Whole task passed.</b> Dashed: expected if the functions were independent.</figcaption></figure>
   <figure><div id="fig-k-functions"></div>
-    <figcaption><b>Single functions passed, by task size.</b> Stays readable when whole tasks almost never pass.</figcaption></figure>
+    <figcaption><b>Single functions passed.</b></figcaption></figure>
 
   <h2>6 · Why attempts fail</h2>
-  <p>Every function that failed its test, by the error it raised. "Wrong function name": the code defines the
-    function under another spelling, e.g. <code>remove_occ</code> for <code>remove_Occ</code>, so the test cannot call it.</p>
+  <p>Share of functions by outcome. <i>Wrong function name</i>: right idea, wrong spelling (<code>remove_occ</code> for <code>remove_Occ</code>).</p>
   <div class="grid-wrap"><table id="cause-table"></table></div>
 
   <h2>7 · Task by task</h2>
-  <p>Solved runs per task. Bold task names mark tasks where the setups of a model disagree; those are the ones
-    worth reading in the result files.</p>
+  <p>Solved runs per task. Bold: the setups disagree.</p>
   <div class="legend" id="legend-heat"></div>
   <div class="grid-wrap"><table class="heat" id="heat"></table></div>
 
@@ -279,9 +267,9 @@ function verdict(first, second, firstName, secondName) {
   const better = models.filter(m => test(m, first, second).p < 0.05 && test(m, first, second).difference > 0);
   const worse = models.filter(m => test(m, first, second).p < 0.05 && test(m, first, second).difference < 0);
   const parts = [better.length
-    ? `${better.map(label).join(" and ")} solved significantly more with ${firstName} than with ${secondName}.`
-    : `No model solved significantly more with ${firstName} than with ${secondName}.`];
-  if (worse.length) parts.push(`${worse.map(label).join(" and ")} did significantly worse with ${firstName}.`);
+    ? `${firstName} better for ${better.map(label).join(", ")}.`
+    : `${firstName} never significantly better.`];
+  if (worse.length) parts.push(`Significantly worse for ${worse.map(label).join(", ")}.`);
   return parts.join(" ");
 }
 
@@ -290,17 +278,17 @@ function renderAnswers() {
   host.replaceChildren();
   const models = modelsAt(state.k);
   const block = (title, text) => { const div = html("div", null, host, "answer"); html("b", title, div); html("span", text, div); };
-  block("Does the team solve more tasks than a single agent? (C vs. A)", verdict("C", "A", "the team (C)", "the single agent (A)"));
-  block("If so, is it the teamwork or just the planning? (C vs. B)",
-    `${verdict("C", "B", "a separate planner (C)", "planning in one answer (B)")} ${verdict("B", "A", "planning (B)", "no planning (A)")}`);
+  block("Does the team solve more than a single agent? (C vs. A)", verdict("C", "A", "Team", "single agent"));
+  block("Teamwork or just planning? (C vs. B)",
+    `C vs. B: ${verdict("C", "B", "Separate planner", "")} B vs. A: ${verdict("B", "A", "Planning", "")}`);
   const extras = models.map(m => test(m, "C", "A")).filter(t => t && t.extra_tokens_per_solve != null);
   const ratios = models.map(m => [stat(m, "C"), stat(m, "A")]).filter(([c, a]) => c && a)
     .map(([c, a]) => (c.prompt_tokens + c.output_tokens) / (a.prompt_tokens + a.output_tokens));
-  block("How much does each extra solved task cost?",
-    `The team uses ${Math.min(...ratios).toFixed(1)}–${Math.max(...ratios).toFixed(1)}× the tokens of the single agent per attempt. ` +
+  block("Cost per extra solved task",
+    `The team uses ${Math.min(...ratios).toFixed(1)}–${Math.max(...ratios).toFixed(1)}× the tokens. ` +
     (extras.length
       ? `Where it solved more, each extra solved task cost about ${extras.map(t => `${int(t.extra_tokens_per_solve)} extra tokens (${label(t.model)})`).join(", ")}.`
-      : "No model solved more tasks with the team than alone, so the extra tokens bought nothing."));
+      : "It never solved more, so the extra tokens bought nothing."));
 
   const table = document.getElementById("answer-table");
   table.replaceChildren();
@@ -326,9 +314,8 @@ function renderRate() {
   });
   const cap = document.getElementById("cap-rate");
   cap.replaceChildren();
-  html("b", "Share of attempts that pass. ", cap);
-  const what = state.k === 1 ? "the function passes" : `all ${state.k} functions pass`;
-  cap.appendChild(document.createTextNode(`An attempt passes when ${what} every ${D.dataset} test. Bars: all runs together. Dots: each of the ${D.runs} runs on its own; their spread is the run-to-run variance.`));
+  html("b", "Pass rate. ", cap);
+  cap.appendChild(document.createTextNode(`Bars: all ${D.runs} runs. Dots: one run each.`));
 }
 
 function renderCost() {
@@ -347,7 +334,7 @@ function renderCost() {
   const cap = document.getElementById("cap-time");
   cap.replaceChildren();
   html("b", "GPU seconds per attempt. ", cap);
-  cap.appendChild(document.createTextNode("Generation time only, measured per batch and split evenly over the batch's attempts. Compare setups within one model; across models it also reflects precision and hardware (Gemma runs in 32-bit floats on a T4)."));
+  cap.appendChild(document.createTextNode("Generation only. Compare within a model (Gemma ran in 32-bit floats)."));
   const perSolve = statsAtK.filter(s => s.tokens_per_solve != null);
   const solve = niceScale(Math.max(...perSolve.map(s => s.tokens_per_solve)));
   groupedBars(document.getElementById("fig-per-solve"), {
@@ -363,10 +350,7 @@ function renderVariance() {
   const sometimes = rows.reduce((sum, c) => sum + (c.sometimes ?? 0), 0);
   const total = rows.reduce((sum, c) => sum + (c.always ?? 0) + (c.sometimes ?? 0) + (c.never ?? 0), 0);
   document.getElementById("variance-intro").textContent =
-    `Every task ran ${D.runs} times per setup with sampling, so the same setup can solve a task in one run and fail it in the next. ` +
-    `Here, ${sometimes} of ${total} task–setup pairs (${pct(sometimes / total)}) changed outcome between runs, and the pass rate of a single run ` +
-    `moves by ${pct(Math.min(...sds))}–${pct(Math.max(...sds))} (standard deviation over runs). A gap between two setups smaller than that spread ` +
-    `says little on its own, which is why section 1 uses a paired test instead of comparing averages.`;
+    `${pct(sometimes / total)} of task–setup pairs changed result between runs. One run's pass rate moves by up to ${pct(Math.max(...sds))}, so smaller gaps between setups mean little.`;
   const host = document.getElementById("fig-consistency");
   host.replaceChildren();
   const bars = models.flatMap(model => SETUPS.map(setup => [model, setup, rows.find(c => c.model === model && c.setup === setup)])).filter(([, , c]) => c);
@@ -478,21 +462,17 @@ function renderHeader() {
   const solvedBySetup = SETUPS.map(setup => [setup, k1.filter(s => s.setup === setup).reduce((sum, s) => sum + s.solved, 0)]);
   const attempts = k1.filter(s => s.setup === "A").reduce((sum, s) => sum + s.attempts, 0);
   document.getElementById("lede").textContent =
-    `Three ways for the same small model to write code: alone (A), with a plan written in the same answer (B), or as a ` +
-    `planner–coder team (C). Over all ${D.models.length} models and ${attempts} attempts per setup, the single agent passed ${solvedBySetup[0][1]}, ` +
-    `plan-then-code ${solvedBySetup[1][1]} and the team ${solvedBySetup[2][1]}, while the team spent the most tokens.`;
+    `A single agent (A), plan-then-code (B) and a planner + coder team (C), same model and tasks. Passed attempts: A ${solvedBySetup[0][1]}, B ${solvedBySetup[1][1]}, C ${solvedBySetup[2][1]} of ${attempts}.`;
   document.getElementById("meta").textContent =
     `${D.models.map(label).join(" · ")} — ${D.tasks_at_k1} ${D.dataset} tasks, ${D.runs} runs per task and setup, task sizes k = ${D.ks.join(", ")}.`;
 }
 
 function renderNotes() {
   const notes = [
-    `Tasks: the first ${D.tasks_at_k1} test tasks of ${D.dataset}, the hand-checked MBPP problems with many more hidden tests than MBPP's three. The model sees the task and MBPP's three example tests; grading runs the full ${D.dataset} test in a separate process.`,
-    `All three setups use the same model, the same task text and the same random seed for a given task and run; only the instructions differ. Sampling at temperature 0.7, so runs can differ.`,
-    `Composite tasks (k > 1) bundle k independent functions. They are bigger, but their parts do not depend on each other, so a planner has little to coordinate.`,
-    `With ${D.tasks_at_k1} tasks and ${D.runs} runs, differences below about 10 percentage points cannot be told apart from chance.`,
-    `Tokens are the fair cost measure across machines. GPU seconds depend on the GPU, the number precision and the batching.`,
-    `Llama 3.2 1B was planned but not run: access to the gated model was not granted in time.`,
+    `${D.tasks_at_k1} ${D.dataset} tasks, ${D.runs} runs each, temperature 0.7; same seed per task and run in every setup.`,
+    `Composite tasks bundle independent functions: bigger, but nothing for a planner to coordinate.`,
+    `With this sample, gaps under ~10 points can be chance.`,
+    `Llama 3.2 1B: gated model, access not granted in time.`,
   ];
   document.getElementById("notes").replaceChildren(...notes.map(n => html("li", n)));
 }
