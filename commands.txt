@@ -6,15 +6,20 @@
 #      and create a read token. The cell asks for it once (hf auth login); paste it there.
 #   4. Fill in RESULTS_DIR: a folder that already exists. Use the folder that holds your earlier results, so
 #      Qwen2.5-Coder and Qwen3 are not rerun.
+#   5. Fill in SETUPS_PARENT: the folder that CONTAINS the setups folder (not setups itself). Example: files at
+#      /content/code/setups/a_single_agent.py -> SETUPS_PARENT = "/content/code". The check line below must
+#      print a path ending in setups/__init__.py; "No module named 'setups'" means the path is wrong.
 # Pasting it again continues where it stopped. Llama or Gemma failing (e.g. no license) prints an ERROR
 # REPORT and the other models still run.
 
 RESULTS_DIR = "<existing folder for the MBPP+ results>"
+SETUPS_PARENT = "<folder that contains the setups folder>"
 %cd /content/agent-team-mbpp
+!PYTHONPATH="{SETUPS_PARENT}" python -c "import setups; print(setups.__file__)"
 !pip install -q datasets
 !hf auth login
-!python run_all.py --models qwen-coder,qwen3,llama,gemma --k 1 --runs 3 --results "{RESULTS_DIR}"
-!python report.py "{RESULTS_DIR}"
+!PYTHONPATH="{SETUPS_PARENT}" python run_all.py --models qwen-coder,qwen3,llama,gemma --k 1 --runs 3 --results "{RESULTS_DIR}"
+!PYTHONPATH="{SETUPS_PARENT}" python report.py "{RESULTS_DIR}"
 
 # Result: RESULTS_DIR/k1/summary.md answers the three kickoff questions per model: pass rate and its variance
 # over the 3 runs (C vs. A, C vs. B with McNemar tests), tokens and GPU seconds per attempt and per extra
