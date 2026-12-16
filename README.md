@@ -120,6 +120,10 @@ python run_all.py --download --models qwen-coder-32b            # fill the cache
 - `<results>/model_size.md` (once a family has two sizes): pass rate by model size, with the planning
   setups' gain over A in percentage points.
 - `<results>/error_report.txt`: the copy-ready error report, if something failed.
+- `<results>/run.log`: every log line with a timestamp (each attempt, progress, errors), appended across runs.
+- Each line of `<results>/k<k>/<model>.jsonl` is one attempt: model, setup, task, run, pass/fail per function,
+  error, prompt and output tokens, `gpu_seconds` (generation), `test_seconds` (grading), `finished_at`,
+  backend, every model call's text, and the extracted code.
 - `python report.py [results folder]` writes `report.html` into that folder: one offline page with pass rate
   and tokens against k, pass rate against model size, and the outcome of every function.
 

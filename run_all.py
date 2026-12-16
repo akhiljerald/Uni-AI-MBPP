@@ -36,6 +36,7 @@ GPU seconds per attempt are a batch's generation time split evenly over its atte
 
 import argparse
 import json
+import logging
 import random
 import re
 import statistics
@@ -46,23 +47,22 @@ import time
 import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from math import comb, prod
 from pathlib import Path
 
 from setups import SOLVERS
-from setups.common import THINKING_TOKENS
 
 RESULTS = Path("results")
-DATASETS = {  # local copies of the Hugging Face datasets, made on first use
+log = logging.getLogger("agent_team")
+DATASETS = {
     "mbpp": ("evalplus/mbppplus", Path("mbppplus.json")),
     "humaneval": ("evalplus/humanevalplus", Path("humanevalplus.json")),
 }
-TEST_SPLIT = range(11, 511)  # MBPP's test split; IDs 1-10 are its few-shot examples
-COMPOSITE_SEED = 2026  # fixed, so every model and every rerun gets the same composite tasks
+TEST_SPLIT = range(11, 511)
+COMPOSITE_SEED = 2026
 
-# name -> (Hugging Face id, family, billions of parameters). "qwen-coder" and "qwen3" keep their names so
-# earlier results stay comparable. Append "-think" to a Qwen3 name to run it with thinking on (no ":", which
-# Windows does not allow in the result file names).
+THINKING_TOKENS = 4096
 MODELS = {
     "qwen-coder-0.5b": ("Qwen/Qwen2.5-Coder-0.5B-Instruct", "Qwen2.5-Coder", 0.5),
     "qwen-coder": ("Qwen/Qwen2.5-Coder-1.5B-Instruct", "Qwen2.5-Coder", 1.5),
@@ -82,7 +82,6 @@ MODELS = {
 
 
 def model_spec(name):
-    """(Hugging Face id, family, size, thinking) for a model name like "qwen3-8b" or "qwen3-8b-think"."""
     thinking = name.endswith("-think")
     base = name.removesuffix("-think")
     if base not in MODELS:
@@ -92,15 +91,11 @@ def model_spec(name):
     hub_id, family, size = MODELS[base]
     return hub_id, family + (" (thinking)" if thinking else ""), size, thinking
 
-TEMPERATURE = 0.7  # sampling, so the 3 runs can differ and variance is measurable
+TEMPERATURE = 0.7
 TOP_P = 0.95
-TEST_TIMEOUT_SECONDS = 20  # per function; MBPP+ runs many more inputs than MBPP's 3 asserts
+TEST_TIMEOUT_SECONDS = 20
 
 def load_tasks(dataset):
-    """Test tasks of either dataset in one shape: task_id, dataset, prompt, test_list (example asserts shown
-    to the model; empty for HumanEval+), code (reference solution), test_imports, test (the EvalPlus test
-    program) and solution_prefix (what the task's own prompt defines before the function: imports and
-    helpers; it is put in front of the model's code)."""
     hub_name, path = DATASETS[dataset]
     if not path.exists():
         from datasets import load_dataset
@@ -114,7 +109,7 @@ def load_tasks(dataset):
     rows = json.loads(path.read_text())
     tasks = []
     for row in rows:
-        task_id = int(str(row["task_id"]).split("/")[-1])  # accepts 11, "Mbpp/11" and "HumanEval/11"
+        task_id = int(str(row["task_id"]).split("/")[-1])
         if dataset == "mbpp":
             if task_id in TEST_SPLIT:
                 tasks.append({**row, "task_id": task_id, "dataset": dataset, "solution_prefix": ""})
@@ -130,7 +125,7 @@ def load_tasks(dataset):
             "test": f"{row['test']}\ncheck({row['entry_point']})",
             "solution_prefix": row["prompt"][:start] if start > 0 else "",
         })
-    return sorted(tasks, key=lambda t: t["task_id"])
+    return sorted(tasks, key=lambda task: task["task_id"])
 
 
 def defined_names(code):
@@ -138,23 +133,20 @@ def defined_names(code):
 
 
 def make_composites(pool, k, count):
-    """Groups of k different tasks, dealt from repeated shuffles of the pool so every task appears about
-    equally often. A group is kept only if no function names clash and the k reference solutions,
-    pasted into one module, pass all k EvalPlus tests: every composite is proven solvable."""
     rng = random.Random(COMPOSITE_SEED + k)
     composites, seen, deck = [], set(), []
     for _ in range(100 * count):
         if len(composites) == count:
             break
         if len(deck) < k:
-            deck = rng.sample(pool, len(pool))  # leftovers of the previous shuffle are dropped
+            deck = rng.sample(pool, len(pool))
         group, deck = deck[:k], deck[k:]
-        ids = frozenset(t["task_id"] for t in group)
-        names = [name for t in group for name in defined_names(t["code"])]
+        ids = frozenset(task["task_id"] for task in group)
+        names = [name for task in group for name in defined_names(task["code"])]
         if ids in seen or len(names) != len(set(names)):
             continue
-        reference = "\n\n".join(t["code"] for t in group)
-        if all(run_tests(t, reference)[0] for t in group):
+        reference = "\n\n".join(task["code"] for task in group)
+        if all(run_tests(task, reference)[0] for task in group):
             seen.add(ids)
             composites.append(group)
     assert len(composites) == count, f"only {len(composites)} valid composites of {k} from a pool of {len(pool)}"
@@ -162,31 +154,27 @@ def make_composites(pool, k, count):
 
 
 def task_groups(pool, composite_pool, k, count):
-    """k=1: each pool task alone. k>1: composites from the composite pool, cached in
-    <results>/k<k>/composites.json so every run and the report use the same ones."""
     if k == 1:
         return [[task] for task in pool]
     cache = RESULTS / f"k{k}" / "composites.json"
-    by_id = {t["task_id"]: t for t in composite_pool}
+    by_id = {task["task_id"]: task for task in composite_pool}
     if cache.exists():
         saved = json.loads(cache.read_text())
-        if len(saved) == count and all(i in by_id for ids in saved for i in ids):
-            return [[by_id[i] for i in ids] for ids in saved]
+        if len(saved) == count and all(task_id in by_id for ids in saved for task_id in ids):
+            return [[by_id[task_id] for task_id in ids] for ids in saved]
     composites = make_composites(composite_pool, k, count)
     cache.parent.mkdir(exist_ok=True)
-    cache.write_text(json.dumps([[t["task_id"] for t in group] for group in composites]))
+    cache.write_text(json.dumps([[task["task_id"] for task in group] for group in composites]))
     return composites
 
 
 def group_id(group):
-    return group[0]["task_id"] if len(group) == 1 else "+".join(str(t["task_id"]) for t in group)
+    return group[0]["task_id"] if len(group) == 1 else "+".join(str(task["task_id"]) for task in group)
 
 
 def extract_code(answer):
-    """All fenced blocks that define a function, in order (later definitions win); falls back to an
-    unclosed fence, then raw text. Composite answers often split the functions over several blocks."""
     blocks = re.findall(r"```(?:python|py)?[^\n]*\n(.*?)```", answer, re.DOTALL)
-    with_def = [b for b in blocks if "def " in b]
+    with_def = [block for block in blocks if "def " in block]
     if with_def:
         return "\n\n".join(with_def)
     if blocks:
@@ -196,7 +184,6 @@ def extract_code(answer):
 
 
 def run_tests(task, code):
-    """Imports the solution as a module (so a __main__ block never runs) and executes the EvalPlus test."""
     with tempfile.TemporaryDirectory() as folder:
         Path(folder, "solution.py").write_text(task["solution_prefix"] + "\n" + code)
         test_program = "\n".join(task["test_imports"] + ["from solution import *", task["test"]])
@@ -222,12 +209,11 @@ def model_dtype(model_id, torch):
     if torch.cuda.get_device_capability()[0] >= 8:
         return torch.bfloat16
     if "gemma" in model_id:
-        return torch.float32  # Gemma 3 overflows in float16
-    return torch.float16  # T4 and V100 only emulate bfloat16, which is slower
+        return torch.float32
+    return torch.float16
 
 
 def chat_text(tokenizer, system, user, thinking):
-    # enable_thinking switches Qwen3's reasoning on or off; other templates ignore it.
     return tokenizer.apply_chat_template(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         add_generation_prompt=True,
@@ -237,7 +223,6 @@ def chat_text(tokenizer, system, user, thinking):
 
 
 def split_thinking(text):
-    """(answer, thought) of a model reply; a thought cut off by the token limit leaves no answer."""
     if "</think>" in text:
         thought, _, answer = text.partition("</think>")
         return answer.strip(), thought.replace("<think>", "").strip()
@@ -246,7 +231,7 @@ def split_thinking(text):
     return text, ""
 
 
-def reply(text, prompt_tokens, completion_tokens, seconds):
+def model_reply(text, prompt_tokens, completion_tokens, seconds):
     answer, thought = split_thinking(text)
     result = {"text": answer, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "seconds": seconds}
     if thought:
@@ -255,7 +240,6 @@ def reply(text, prompt_tokens, completion_tokens, seconds):
 
 
 class Agent:
-    """Batched chat calls through Hugging Face transformers; reports tokens and GPU seconds per answer."""
 
     def __init__(self, model_id, thinking=False, gpus=1, max_model_len=None):
         import torch
@@ -273,7 +257,11 @@ class Agent:
         self.stop_ids = set(eos if isinstance(eos, list) else [eos]) | {self.tokenizer.pad_token_id}
 
     def ask(self, system, users, max_new_tokens, seed):
-        """One answer per prompt in `users`; halves the batch and retries when the GPU runs out of memory."""
+        if self.thinking:
+            max_new_tokens += THINKING_TOKENS
+        return self.ask_with_memory_retry(system, users, max_new_tokens, seed)
+
+    def ask_with_memory_retry(self, system, users, max_new_tokens, seed):
         try:
             return self.generate(system, users, max_new_tokens, seed)
         except self.torch.cuda.OutOfMemoryError:
@@ -281,13 +269,13 @@ class Agent:
                 raise
             self.torch.cuda.empty_cache()
             half = len(users) // 2
-            return self.ask(system, users[:half], max_new_tokens, seed) + self.ask(system, users[half:], max_new_tokens, seed + 1)
+            first = self.ask_with_memory_retry(system, users[:half], max_new_tokens, seed)
+            return first + self.ask_with_memory_retry(system, users[half:], max_new_tokens, seed + 1)
 
     def generate(self, system, users, max_new_tokens, seed):
         from transformers import set_seed
 
         texts = [chat_text(self.tokenizer, system, user, self.thinking) for user in users]
-        # The chat template already wrote any BOS token into the text.
         inputs = self.tokenizer(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(self.model.device)
         set_seed(seed)
         self.synchronize()
@@ -306,7 +294,7 @@ class Agent:
         answers = []
         for prompt_tokens, row in zip(inputs["attention_mask"].sum(dim=1).tolist(), output[:, inputs["input_ids"].shape[1] :].tolist()):
             length = next((i + 1 for i, token in enumerate(row) if token in self.stop_ids), len(row))
-            answers.append(reply(self.tokenizer.decode(row[:length], skip_special_tokens=True), prompt_tokens, length, seconds))
+            answers.append(model_reply(self.tokenizer.decode(row[:length], skip_special_tokens=True), prompt_tokens, length, seconds))
         return answers
 
     def synchronize(self):
@@ -315,7 +303,6 @@ class Agent:
 
 
 class VLLMAgent:
-    """Batched chat calls through vLLM, which schedules a whole batch far faster than transformers."""
 
     def __init__(self, model_id, thinking=False, gpus=1, max_model_len=12288):
         import torch
@@ -335,7 +322,9 @@ class VLLMAgent:
     def ask(self, system, users, max_new_tokens, seed):
         from vllm import SamplingParams
 
-        # Token ids, not text: vLLM would otherwise add a second BOS token to templates that already have one.
+        if self.thinking:
+            max_new_tokens += THINKING_TOKENS
+
         prompts = [
             {"prompt_token_ids": self.tokenizer(chat_text(self.tokenizer, system, user, self.thinking), add_special_tokens=False)["input_ids"]}
             for user in users
@@ -353,7 +342,7 @@ class VLLMAgent:
         outputs = self.llm.generate(prompts, params, use_tqdm=False)
         seconds = (time.perf_counter() - started) / len(users)
         return [
-            reply(out.outputs[0].text, len(prompt["prompt_token_ids"]), len(out.outputs[0].token_ids), seconds)
+            model_reply(out.outputs[0].text, len(prompt["prompt_token_ids"]), len(out.outputs[0].token_ids), seconds)
             for prompt, out in zip(prompts, outputs)
         ]
 
@@ -361,15 +350,14 @@ class VLLMAgent:
 BACKENDS = {"hf": Agent, "vllm": VLLMAgent}
 
 
-def done_keys(results_path):
+def finished_attempt_keys(results_path):
     if not results_path.exists():
         return set()
     rows = [json.loads(line) for line in results_path.read_text().splitlines() if line.strip()]
-    return {(r["model"], r["setup"], r["task_id"], r["run"]) for r in rows}
+    return {(row["model"], row["setup"], row["task_id"], row["run"]) for row in rows}
 
 
 def mcnemar_exact(only_first, only_second):
-    """Two-sided exact McNemar p-value from the two discordant counts."""
     n = only_first + only_second
     if n == 0:
         return 1.0
@@ -380,8 +368,8 @@ def mcnemar_exact(only_first, only_second):
 def selfcheck(pool, composite_pool, composites):
     started = time.perf_counter()
     with ThreadPoolExecutor() as executor:
-        passed = list(executor.map(lambda t: run_tests(t, t["code"])[0], pool))
-    failures = [t["task_id"] for t, ok in zip(pool, passed) if not ok]
+        passed = list(executor.map(lambda task: run_tests(task, task["code"])[0], pool))
+    failures = [task["task_id"] for task, ok in zip(pool, passed) if not ok]
     assert not failures, f"reference solutions fail their own tests: {failures}"
     broken = {**pool[0], "test": "assert False"}
     assert run_tests(broken, pool[0]["code"]) == (False, "AssertionError")
@@ -411,7 +399,6 @@ def load_rows(folder):
 
 
 def ordered_models(present):
-    """Family by family, small to large, thinking variants after their base model; unknown names last."""
     order = list(MODELS)
 
     def key(name):
@@ -422,59 +409,55 @@ def ordered_models(present):
 
 
 def summarize(rows):
-    """One record per (model, setup): pass rate per run, tokens and GPU time per attempt."""
     groups = defaultdict(list)
     for row in rows:
         groups[(row["model"], row["setup"])].append(row)
     summary = {}
     for (model, setup), group in groups.items():
-        runs = sorted({r["run"] for r in group})
-        run_rates = [statistics.mean(r["passed"] for r in group if r["run"] == run) for run in runs]
+        runs = sorted({row["run"] for row in group})
+        run_rates = [statistics.mean(row["passed"] for row in group if row["run"] == run) for run in runs]
         summary[model, setup] = {
             "attempts": len(group),
-            "solved": sum(r["passed"] for r in group),
-            "pass_rate": statistics.mean(r["passed"] for r in group),
+            "solved": sum(row["passed"] for row in group),
+            "pass_rate": statistics.mean(row["passed"] for row in group),
             "run_sd": statistics.stdev(run_rates) if len(run_rates) > 1 else 0.0,
             "run_rates": run_rates,
-            "tokens": statistics.mean(r["prompt_tokens"] + r["completion_tokens"] for r in group),
-            "completion_tokens": statistics.mean(r["completion_tokens"] for r in group),
-            "gpu_seconds": statistics.mean(r["gpu_seconds"] for r in group),
+            "tokens": statistics.mean(row["prompt_tokens"] + row["completion_tokens"] for row in group),
+            "completion_tokens": statistics.mean(row["completion_tokens"] for row in group),
+            "gpu_seconds": statistics.mean(row["gpu_seconds"] for row in group),
         }
     return summary
 
 
-def paired(rows, model, first, second):
-    """Discordant (task, run) pairs: attempts of two setups on the same task and run index."""
-    outcome = {(r["setup"], r["task_id"], r["run"]): r["passed"] for r in rows if r["model"] == model}
-    keys = [(t, run) for (s, t, run) in outcome if s == first and (second, t, run) in outcome]
-    only_first = sum(outcome[first, t, run] and not outcome[second, t, run] for t, run in keys)
-    only_second = sum(outcome[second, t, run] and not outcome[first, t, run] for t, run in keys)
+def discordant_pairs(rows, model, first, second):
+    outcome = {(row["setup"], row["task_id"], row["run"]): row["passed"] for row in rows if row["model"] == model}
+    keys = [(task_id, run) for (setup, task_id, run) in outcome if setup == first and (second, task_id, run) in outcome]
+    only_first = sum(outcome[first, task_id, run] and not outcome[second, task_id, run] for task_id, run in keys)
+    only_second = sum(outcome[second, task_id, run] and not outcome[first, task_id, run] for task_id, run in keys)
     return only_first, only_second, mcnemar_exact(only_first, only_second)
 
 
 def cost_per_extra_solve(summary, model, cheap, expensive):
-    """Extra tokens and GPU seconds per additionally solved attempt, or None when nothing extra was solved."""
-    a, b = summary[model, cheap], summary[model, expensive]
-    extra_solved = b["solved"] - a["solved"]
+    cheap_stats, expensive_stats = summary[model, cheap], summary[model, expensive]
+    extra_solved = expensive_stats["solved"] - cheap_stats["solved"]
     if extra_solved <= 0:
         return None
-    extra_tokens = (b["tokens"] - a["tokens"]) * b["attempts"]
-    extra_seconds = (b["gpu_seconds"] - a["gpu_seconds"]) * b["attempts"]
+    extra_tokens = (expensive_stats["tokens"] - cheap_stats["tokens"]) * expensive_stats["attempts"]
+    extra_seconds = (expensive_stats["gpu_seconds"] - cheap_stats["gpu_seconds"]) * expensive_stats["attempts"]
     return extra_tokens / extra_solved, extra_seconds / extra_solved
 
 
 def disagreements(rows, model):
-    """Tasks whose solve count over the runs differs between setups."""
     counts = defaultdict(lambda: defaultdict(int))
     totals = defaultdict(lambda: defaultdict(int))
-    for r in rows:
-        if r["model"] == model:
-            counts[r["task_id"]][r["setup"]] += r["passed"]
-            totals[r["task_id"]][r["setup"]] += 1
+    for row in rows:
+        if row["model"] == model:
+            counts[row["task_id"]][row["setup"]] += row["passed"]
+            totals[row["task_id"]][row["setup"]] += 1
     return {
-        task: {s: f"{counts[task][s]}/{totals[task][s]}" for s in SETUPS if totals[task][s]}
+        task: {setup: f"{counts[task][setup]}/{totals[task][setup]}" for setup in SETUPS if totals[task][setup]}
         for task in sorted(counts, key=str)
-        if len({counts[task][s] for s in SETUPS if totals[task][s]}) > 1
+        if len({counts[task][setup] for setup in SETUPS if totals[task][setup]}) > 1
     }
 
 
@@ -483,32 +466,32 @@ def write_summary(rows, summary, models, folder):
     lines += ["| Model | Setup | Pass rate | Per-run rates | Tokens / attempt | Output tokens | GPU s / attempt |", "|---|---|---|---|---|---|---|"]
     for model in models:
         for setup in SETUPS:
-            s = summary.get((model, setup))
-            if s:
-                rates = ", ".join(f"{r:.0%}" for r in s["run_rates"])
+            stats = summary.get((model, setup))
+            if stats:
+                rates = ", ".join(f"{rate:.0%}" for rate in stats["run_rates"])
                 lines.append(
-                    f"| {model} | {SETUPS[setup]} | {s['pass_rate']:.1%} ± {s['run_sd']:.1%} | {rates} "
-                    f"| {s['tokens']:.0f} | {s['completion_tokens']:.0f} | {s['gpu_seconds']:.2f} |"
+                    f"| {model} | {SETUPS[setup]} | {stats['pass_rate']:.1%} ± {stats['run_sd']:.1%} | {rates} "
+                    f"| {stats['tokens']:.0f} | {stats['completion_tokens']:.0f} | {stats['gpu_seconds']:.2f} |"
                 )
     lines += ["", "## Paired comparison (exact McNemar on matching task + run)", ""]
     lines += ["| Model | Comparison | Only first solved | Only second solved | p | Extra tokens per extra solve | Extra GPU s per extra solve |", "|---|---|---|---|---|---|---|"]
     for model in models:
         for first, second in [("C", "A"), ("C", "B"), ("B", "A")]:
             if (model, first) in summary and (model, second) in summary:
-                only_first, only_second, p = paired(rows, model, first, second)
+                only_first, only_second, p_value = discordant_pairs(rows, model, first, second)
                 cost = cost_per_extra_solve(summary, model, second, first)
                 cost_cells = f"{cost[0]:.0f} | {cost[1]:.2f}" if cost else "no extra solves | –"
-                lines.append(f"| {model} | {first} vs {second} | {only_first} | {only_second} | {p:.3f} | {cost_cells} |")
+                lines.append(f"| {model} | {first} vs {second} | {only_first} | {only_second} | {p_value:.3f} | {cost_cells} |")
     lines += ["", "## Tasks where the setups disagree (solved / runs)", ""]
     for model in models:
         lines += [f"**{model}**", "", "| Task | " + " | ".join(SETUPS) + " |", "|---|" + "---|" * len(SETUPS)]
         for task, cells in disagreements(rows, model).items():
-            lines.append(f"| {task} | " + " | ".join(cells.get(s, "–") for s in SETUPS) + " |")
+            lines.append(f"| {task} | " + " | ".join(cells.get(stats, "–") for stats in SETUPS) + " |")
         lines.append("")
     (folder / "summary.md").write_text("\n".join(lines))
 
 
-def pyplot():
+def load_pyplot():
     import matplotlib
 
     matplotlib.use("Agg")
@@ -519,7 +502,7 @@ def pyplot():
 
 
 def plot(summary, models, folder):
-    plt = pyplot()
+    plt = load_pyplot()
     width = 0.26
     fig, ax = plt.subplots(figsize=(9, 4.8))
     for i, setup in enumerate(SETUPS):
@@ -553,25 +536,23 @@ def plot(summary, models, folder):
 
 
 def scaling_table(rows_by_k):
-    """Per (model, setup, k): observed pass rate, share of functions that pass, and the pass rate k=1
-    predicts if the k functions were solved independently (product of their k=1 solve rates)."""
     single = defaultdict(list)
-    for r in rows_by_k[1]:
-        single[r["model"], r["setup"], r["task_id"]].append(r["passed"])
+    for row in rows_by_k[1]:
+        single[row["model"], row["setup"], row["task_id"]].append(row["passed"])
     table = {}
     for k, rows in rows_by_k.items():
         groups = defaultdict(list)
-        for r in rows:
-            groups[r["model"], r["setup"]].append(r)
+        for row in rows:
+            groups[row["model"], row["setup"]].append(row)
         for (model, setup), group in groups.items():
             predictions = [
-                prod(statistics.mean(single[model, setup, i]) for i in r["subtask_ids"])
-                for r in group
-                if all((model, setup, i) in single for i in r["subtask_ids"])
+                prod(statistics.mean(single[model, setup, task_id]) for task_id in row["subtask_ids"])
+                for row in group
+                if all((model, setup, task_id) in single for task_id in row["subtask_ids"])
             ]
             table[model, setup, k] = {
-                "observed": statistics.mean(r["passed"] for r in group),
-                "functions": statistics.mean(statistics.mean(r["subtasks_passed"]) for r in group),
+                "observed": statistics.mean(row["passed"] for row in group),
+                "functions": statistics.mean(statistics.mean(row["subtasks_passed"]) for row in group),
                 "predicted": statistics.mean(predictions) if predictions else None,
                 "attempts": len(group),
             }
@@ -594,13 +575,13 @@ def write_scaling(table):
     for model in models:
         for setup in SETUPS:
             for k in ks:
-                s = table.get((model, setup, k))
-                if s:
-                    predicted = f"{s['predicted']:.1%}" if s["predicted"] is not None and k > 1 else "–"
-                    lines.append(f"| {model} | {SETUPS[setup]} | {k} | {s['attempts']} | {s['observed']:.1%} | {s['functions']:.1%} | {predicted} |")
+                stats = table.get((model, setup, k))
+                if stats:
+                    predicted = f"{stats['predicted']:.1%}" if stats["predicted"] is not None and k > 1 else "–"
+                    lines.append(f"| {model} | {SETUPS[setup]} | {k} | {stats['attempts']} | {stats['observed']:.1%} | {stats['functions']:.1%} | {predicted} |")
     (RESULTS / "scaling.md").write_text("\n".join(lines))
 
-    plt = pyplot()
+    plt = load_pyplot()
     columns = min(4, len(models))
     rows = -(-len(models) // columns)
     fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 4.5 * rows), squeeze=False)
@@ -611,9 +592,9 @@ def write_scaling(table):
             points = [(k, table[model, setup, k]) for k in ks if (model, setup, k) in table]
             if not points:
                 continue
-            ax.plot([k for k, _ in points], [s["observed"] * 100 for _, s in points], "-o", color=SETUP_COLORS[setup], label=SETUPS[setup])
-            predicted = [(k, s["predicted"]) for k, s in points if s["predicted"] is not None]
-            ax.plot([k for k, _ in predicted], [p * 100 for _, p in predicted], "--", color=SETUP_COLORS[setup], alpha=0.6)
+            ax.plot([k for k, _ in points], [stats["observed"] * 100 for _, stats in points], "-o", color=SETUP_COLORS[setup], label=SETUPS[setup])
+            predicted = [(k, stats["predicted"]) for k, stats in points if stats["predicted"] is not None]
+            ax.plot([k for k, _ in predicted], [predicted_rate * 100 for _, predicted_rate in predicted], "--", color=SETUP_COLORS[setup], alpha=0.6)
         ax.set_title(model)
         ax.set_xlabel("k (functions per task)")
         ax.set_xticks(ks)
@@ -628,7 +609,6 @@ def write_scaling(table):
 
 
 def write_model_size(rows_by_k):
-    """Pass rate per family, size, k and setup, with the planning setups' gain over A in points."""
     lines = [
         "# Pass rate by model size",
         "",
@@ -646,48 +626,47 @@ def write_model_size(rows_by_k):
                 _, family, size, _ = model_spec(model)
             except ValueError:
                 continue
-            rates = {s: summary[model, s]["pass_rate"] for s in SETUPS if (model, s) in summary}
+            rates = {setup: summary[model, setup]["pass_rate"] for setup in SETUPS if (model, setup) in summary}
             families[family].append((size, model, k, rates))
     shown = {f: entries for f, entries in families.items() if len({size for size, *_ in entries}) > 1}
     if not shown:
         return False
     for family, entries in shown.items():
         for size, model, k, rates in sorted(entries):
-            cells = [f"{rates[s]:.1%}" if s in rates else "–" for s in SETUPS]
-            gains = [f"{(rates[s] - rates['A']) * 100:+.1f}" if s in rates and "A" in rates else "–" for s in ("B", "C")]
+            cells = [f"{rates[setup]:.1%}" if setup in rates else "–" for setup in SETUPS]
+            gains = [f"{(rates[setup] - rates['A']) * 100:+.1f}" if setup in rates and "A" in rates else "–" for setup in ("B", "C")]
             lines.append(f"| {family} | {size:g}B | {model} | {k} | " + " | ".join(cells + gains) + " |")
     (RESULTS / "model_size.md").write_text("\n".join(lines))
     return True
 
 
 def rescore(paths, tasks):
-    """Re-grades code saved by an earlier run with the MBPP+ tests; shows passes the 3 MBPP asserts let through."""
-    by_id = {t["task_id"]: t for t in tasks}
+    by_id = {task["task_id"]: task for task in tasks}
     counts = defaultdict(lambda: {"attempts": 0, "mbpp": 0, "plus": 0, "false_pass": 0})
     missing = set()
     for path in paths:
         rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
-        for i, r in enumerate(rows, 1):
-            task = by_id.get(r["task_id"])
+        for row_number, row in enumerate(rows, 1):
+            task = by_id.get(row["task_id"])
             if task is None:
-                missing.add(r["task_id"])
+                missing.add(row["task_id"])
                 continue
-            plus = run_tests(task, r["code"])[0]
-            c = counts[r["model"], r["setup"]]
-            c["attempts"] += 1
-            c["mbpp"] += r["passed"]
-            c["plus"] += plus
-            c["false_pass"] += r["passed"] and not plus
-            if i % 30 == 0:
-                print(f"{path}: {i}/{len(rows)} re-graded", flush=True)
+            plus = run_tests(task, row["code"])[0]
+            count = counts[row["model"], row["setup"]]
+            count["attempts"] += 1
+            count["mbpp"] += row["passed"]
+            count["plus"] += plus
+            count["false_pass"] += row["passed"] and not plus
+            if row_number % 30 == 0:
+                print(f"{path}: {row_number}/{len(rows)} re-graded", flush=True)
     lines = [
         "# Earlier results re-graded with MBPP+ tests",
         "",
         "| Model | Setup | Attempts | Passed MBPP (3 asserts) | Passed MBPP+ | Passed MBPP but fail MBPP+ |",
         "|---|---|---|---|---|---|",
     ]
-    for (model, setup), c in sorted(counts.items()):
-        lines.append(f"| {model} | {SETUPS[setup]} | {c['attempts']} | {c['mbpp']} | {c['plus']} | {c['false_pass']} |")
+    for (model, setup), count in sorted(counts.items()):
+        lines.append(f"| {model} | {SETUPS[setup]} | {count['attempts']} | {count['mbpp']} | {count['plus']} | {count['false_pass']} |")
     if missing:
         lines += ["", f"Not in MBPP+ (skipped): tasks {sorted(missing)}"]
     (RESULTS / "rescore.md").write_text("\n".join(lines))
@@ -695,30 +674,16 @@ def rescore(paths, tasks):
 
 
 CURRENT_STEP = {"setup": "loading model"}
-
-
-def grade(batch, codes):
-    """MBPP+ results per attempt and function; tests run in parallel, each in its own subprocess."""
-    jobs = [(i, task, code) for i, ((group, _), code) in enumerate(zip(batch, codes)) for task in group]
-    with ThreadPoolExecutor() as pool:
-        outcomes = list(pool.map(lambda job: run_tests(job[1], job[2]), jobs))
-    results = [[] for _ in batch]
-    for (i, _, _), outcome in zip(jobs, outcomes):
-        results[i].append(outcome)
-    return results
-
-
 LOADED_AGENT = {}
 AGENT_OPTIONS = {"backend": "hf", "gpus": 1, "max_model_len": 12288}
-DEADLINE = [None]  # wall-clock time after which no new batch starts (--stop-after)
+STOP_AT = {"time": None}
 
 
-class TimeUp(Exception):
-    """The --stop-after budget is used up; everything finished so far is saved."""
+class StopTimeReached(Exception):
+    pass
 
 
-def agent_for(model):
-    """Keeps one model on the GPU across k values; loading another model releases the previous one."""
+def load_agent(model):
     if model not in LOADED_AGENT:
         LOADED_AGENT.clear()
         hub_id, _, _, thinking = model_spec(model)
@@ -727,69 +692,94 @@ def agent_for(model):
     return LOADED_AGENT[model]
 
 
-def run_model(model, setups, runs, groups, folder, batch_size):
-    results_path = folder / f"{model}.jsonl"
-    finished = done_keys(results_path)
-    pending = {
-        setup: [(g, run) for g in groups for run in range(runs) if (model, setup, group_id(g), run) not in finished]
+def pending_attempts(model, setups, runs, groups, results_path):
+    finished = finished_attempt_keys(results_path)
+    return {
+        setup: [(group, run) for group in groups for run in range(runs) if (model, setup, group_id(group), run) not in finished]
         for setup in setups
     }
-    total = sum(len(p) for p in pending.values())
+
+
+def grade_batch(batch, codes):
+    started = time.perf_counter()
+    jobs = [(index, task, code) for index, ((group, _), code) in enumerate(zip(batch, codes)) for task in group]
+    with ThreadPoolExecutor() as executor:
+        outcomes = list(executor.map(lambda job: run_tests(job[1], job[2]), jobs))
+    results = [[] for _ in batch]
+    for (index, _, _), outcome in zip(jobs, outcomes):
+        results[index].append(outcome)
+    return results, (time.perf_counter() - started) / len(batch)
+
+
+def attempt_row(model, setup, group, run, calls, code, test_results, test_seconds):
+    errors = [f"{task['task_id']}: {error}" for task, (ok, error) in zip(group, test_results) if not ok]
+    return {
+        "model": model,
+        "setup": setup,
+        "task_id": group_id(group),
+        "subtask_ids": [task["task_id"] for task in group],
+        "subtasks_passed": [ok for ok, _ in test_results],
+        "run": run,
+        "passed": all(ok for ok, _ in test_results),
+        "error": "; ".join(errors) if len(group) > 1 else test_results[0][1],
+        "prompt_tokens": sum(call["prompt_tokens"] for call in calls),
+        "completion_tokens": sum(call["completion_tokens"] for call in calls),
+        "gpu_seconds": round(sum(call["seconds"] for call in calls), 3),
+        "test_seconds": round(test_seconds, 3),
+        "backend": AGENT_OPTIONS["backend"],
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "calls": calls,
+        "code": code,
+    }
+
+
+def save_attempt(results_path, row):
+    with results_path.open("a") as out:
+        out.write(json.dumps(row) + "\n")
+    functions = len(row["subtask_ids"])
+    functions_passed = f" ({sum(row['subtasks_passed'])}/{functions} functions)" if functions > 1 else ""
+    log.info(
+        f"{row['model']} k={functions} {row['setup']} task {row['task_id']} run {row['run']}: "
+        f"{'PASS' if row['passed'] else 'fail'}{functions_passed} {row['completion_tokens']} tok {row['gpu_seconds']}s"
+    )
+
+
+def log_progress(model, k, saved, total, started):
+    minutes = (time.perf_counter() - started) / 60
+    log.info(
+        f"PROGRESS {model} k={k}: {saved}/{total} attempts saved, {minutes:.1f} min, "
+        f"about {minutes / saved * (total - saved):.0f} min left for this model and k"
+    )
+
+
+def run_model(model, setups, runs, groups, folder, batch_size):
+    results_path = folder / f"{model}.jsonl"
+    pending = pending_attempts(model, setups, runs, groups, results_path)
+    total = sum(len(attempts) for attempts in pending.values())
     k = len(groups[0])
     if not total:
-        print(f"{model} k={k} {','.join(setups)}: all attempts already done", flush=True)
+        log.info(f"{model} k={k} {','.join(setups)}: all attempts already done")
         return
-    agent = agent_for(model)
-    done, started = 0, time.perf_counter()
+    agent = load_agent(model)
+    saved, started = 0, time.perf_counter()
     for setup in setups:
         for start in range(0, len(pending[setup]), batch_size):
-            if DEADLINE[0] is not None and time.time() > DEADLINE[0]:
-                raise TimeUp
+            if STOP_AT["time"] is not None and time.time() > STOP_AT["time"]:
+                raise StopTimeReached
             batch = pending[setup][start : start + batch_size]
             first_group, first_run = batch[0]
             CURRENT_STEP.update(setup=setup, task=group_id(first_group), run=first_run, batch=len(batch))
-            seed = 1000 * first_run + sum(t["task_id"] for t in first_group)
+            seed = 1000 * first_run + sum(task["task_id"] for task in first_group)
             all_calls = SOLVERS[setup](agent, [group for group, _ in batch], seed)
             codes = [extract_code(calls[-1]["text"]) for calls in all_calls]
-            for (group, run), calls, code, results in zip(batch, all_calls, codes, grade(batch, codes)):
-                task_id = group_id(group)
-                passed = all(ok for ok, _ in results)
-                errors = [f"{t['task_id']}: {error}" for t, (ok, error) in zip(group, results) if not ok]
-                row = {
-                    "model": model,
-                    "setup": setup,
-                    "task_id": task_id,
-                    "subtask_ids": [t["task_id"] for t in group],
-                    "subtasks_passed": [ok for ok, _ in results],
-                    "run": run,
-                    "passed": passed,
-                    "error": "; ".join(errors) if len(group) > 1 else results[0][1],
-                    "prompt_tokens": sum(c["prompt_tokens"] for c in calls),
-                    "completion_tokens": sum(c["completion_tokens"] for c in calls),
-                    "gpu_seconds": round(sum(c["seconds"] for c in calls), 3),
-                    "backend": AGENT_OPTIONS["backend"],
-                    "calls": calls,
-                    "code": code,
-                }
-                with results_path.open("a") as out:
-                    out.write(json.dumps(row) + "\n")
-                functions = f" ({sum(row['subtasks_passed'])}/{len(group)} functions)" if len(group) > 1 else ""
-                print(
-                    f"{model} k={len(group)} {setup} task {task_id} run {run}: "
-                    f"{'PASS' if passed else 'fail'}{functions} {row['completion_tokens']} tok {row['gpu_seconds']}s",
-                    flush=True,
-                )
-            done += len(batch)
-            minutes = (time.perf_counter() - started) / 60
-            print(
-                f"PROGRESS {model} k={k}: {done}/{total} attempts saved, {minutes:.1f} min, "
-                f"about {minutes / done * (total - done):.0f} min left for this model and k",
-                flush=True,
-            )
+            all_test_results, test_seconds = grade_batch(batch, codes)
+            for (group, run), calls, code, test_results in zip(batch, all_calls, codes, all_test_results):
+                save_attempt(results_path, attempt_row(model, setup, group, run, calls, code, test_results, test_seconds))
+            saved += len(batch)
+            log_progress(model, k, saved, total, started)
 
 
 def error_report(model, error):
-    """Short, hand-copyable report of one failure: environment, failing step, traceback tail."""
     try:
         import torch
         import transformers
@@ -810,7 +800,7 @@ def error_report(model, error):
     report = "\n".join(line.rstrip() for line in lines)
     with (RESULTS / "error_report.txt").open("a") as out:
         out.write(report + "\n")
-    print(report, flush=True)
+    log.error(report)
 
 
 def analyze():
@@ -827,21 +817,20 @@ def analyze():
         try:
             plot(summary, models, folder)
         except ImportError:
-            print("matplotlib not installed: skipped plots")
+            log.info("matplotlib not installed: skipped plots")
     assert rows_by_k, f"no results in {RESULTS}/k*/"
     if 1 in rows_by_k and len(rows_by_k) > 1:
         try:
             write_scaling(scaling_table(rows_by_k))
         except ImportError:
-            print("matplotlib not installed: skipped scaling plot")
+            log.info("matplotlib not installed: skipped scaling plot")
         print((RESULTS / "scaling.md").read_text())
     if write_model_size(rows_by_k):
         print((RESULTS / "model_size.md").read_text())
-    print(f"summaries and plots written under {RESULTS}/")
+    log.info(f"summaries and plots written under {RESULTS}/")
 
 
 def download(models):
-    """Fills the Hugging Face cache with the models' weights and writes both dataset files; no GPU needed."""
     from huggingface_hub import snapshot_download
 
     for dataset in DATASETS:
@@ -853,7 +842,6 @@ def download(models):
 
 
 def check_results_folder(dataset):
-    """Stops unless the results folder exists and holds no results of another dataset."""
     if not RESULTS.is_dir():
         sys.exit(
             f"STOPPED: results folder {RESULTS.resolve()} does not exist. Create it first "
@@ -864,7 +852,16 @@ def check_results_folder(dataset):
     if saved and saved != dataset:
         sys.exit(f"STOPPED: {RESULTS.resolve()} holds {saved} results; use another --results folder for {dataset}.")
     marker.write_text(dataset)
-    print(f"results folder: {RESULTS.resolve()} ({dataset})", flush=True)
+
+
+def setup_logging():
+    log.handlers.clear()
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    formatter = logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    for handler in (logging.StreamHandler(sys.stdout), logging.FileHandler(RESULTS / "run.log", encoding="utf-8")):
+        handler.setFormatter(formatter)
+        log.addHandler(handler)
 
 
 def main():
@@ -899,10 +896,12 @@ def main():
         return download(models)
     RESULTS = Path(args.results)
     check_results_folder(args.dataset)
+    setup_logging()
+    log.info(f"results folder: {RESULTS.resolve()} ({args.dataset}); command: {' '.join(sys.argv[1:])}")
     AGENT_OPTIONS.update(backend=args.backend, gpus=args.gpus, max_model_len=args.max_model_len)
     batch = args.batch or (128 if args.backend == "vllm" else 16)
     if args.stop_after is not None:
-        DEADLINE[0] = time.time() + args.stop_after * 60
+        STOP_AT["time"] = time.time() + args.stop_after * 60
 
     CURRENT_STEP["setup"] = f"loading {args.dataset}"
     try:
@@ -932,18 +931,17 @@ def main():
             CURRENT_STEP.update(setup="loading model", k=k)
             try:
                 run_model(model, args.setups.split(","), args.runs, groups, RESULTS / f"k{k}", batch)
-            except TimeUp:
+            except StopTimeReached:
                 stopped = True
                 break
             except Exception as error:
                 error_report(f"{model} k={k}", error)
-                print(f"SKIPPED {model} k={k}; continuing", flush=True)
+                log.info(f"SKIPPED {model} k={k}; continuing")
         LOADED_AGENT.clear()
         if stopped:
-            print(
+            log.info(
                 f"STOPPED after {args.stop_after:g} minutes (--stop-after). Every finished attempt is saved in "
-                f"{RESULTS}; rerun the same command, here or elsewhere with that folder, to continue.",
-                flush=True,
+                f"{RESULTS}; rerun the same command, here or elsewhere with that folder, to continue."
             )
             break
     CURRENT_STEP.clear()

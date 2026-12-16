@@ -28,7 +28,6 @@ def log_text(path):
 
 
 def prompt_means(text):
-    """{k: {(model, setup): mean prompt tokens}} from every printed '# Results (k<k>)' table."""
     means = {}
     for section in re.split(r"^# Results \(k", text, flags=re.MULTILINE)[1:]:
         k = int(section.split(")", 1)[0])
@@ -41,7 +40,7 @@ def rebuild(log_path, results):
     text = log_text(log_path)
     means = prompt_means(text)
     rows_by_file, composites, seen = {}, {}, set()
-    for m in filter(None, map(ATTEMPT.match, text.splitlines())):
+    for m in filter(None, map(ATTEMPT.search, text.splitlines())):
         model, k, setup, task, run, verdict, n_ok, _, out_tokens, seconds = m.groups()
         k = int(k)
         if (model, k, setup, task, run) in seen:

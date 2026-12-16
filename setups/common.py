@@ -1,7 +1,6 @@
-"""What the three setups share: the system prompts, how a task is shown to the model, and the token budget
-for Qwen3's thinking mode. A task group holds one task (k=1) or the k tasks of a composite."""
-
-THINKING_TOKENS = 4096  # extra output budget per call when thinking is on; a cut-off thought yields no code
+CODE_TOKENS_PER_FUNCTION = 512
+PLAN_AND_CODE_TOKENS_PER_FUNCTION = 896
+PLAN_TOKENS_PER_FUNCTION = 384
 
 CODER_SYSTEM = "You are an expert Python programmer."
 PLANNER_SYSTEM = "You are a software architect. You write plans, you never write code."

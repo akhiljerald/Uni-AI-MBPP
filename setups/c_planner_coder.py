@@ -1,7 +1,13 @@
-"""Setup C, planner + coder (the team): a planner agent writes the plan, a separate coder agent turns the task
-and that plan into code. Two calls, two system prompts."""
-
-from setups.common import CODE_ONLY, CODER_SYSTEM, PLANNER_SYSTEM, THINKING_TOKENS, deliverable, plan_instruction, task_text
+from setups.common import (
+    CODE_ONLY,
+    CODE_TOKENS_PER_FUNCTION,
+    CODER_SYSTEM,
+    PLAN_TOKENS_PER_FUNCTION,
+    PLANNER_SYSTEM,
+    deliverable,
+    plan_instruction,
+    task_text,
+)
 
 
 def prompt_planner(group):
@@ -16,7 +22,8 @@ def prompt_coder(group, plan):
 
 
 def solve(agent, groups, seed):
-    k, extra = len(groups[0]), THINKING_TOKENS if agent.thinking else 0
-    plans = agent.ask(PLANNER_SYSTEM, [prompt_planner(g) for g in groups], 384 * k + extra, seed)
-    codes = agent.ask(CODER_SYSTEM, [prompt_coder(g, p["text"]) for g, p in zip(groups, plans)], 512 * k + extra, seed + 1)
+    functions = len(groups[0])
+    plans = agent.ask(PLANNER_SYSTEM, [prompt_planner(group) for group in groups], PLAN_TOKENS_PER_FUNCTION * functions, seed)
+    coder_prompts = [prompt_coder(group, plan["text"]) for group, plan in zip(groups, plans)]
+    codes = agent.ask(CODER_SYSTEM, coder_prompts, CODE_TOKENS_PER_FUNCTION * functions, seed + 1)
     return [[plan, code] for plan, code in zip(plans, codes)]

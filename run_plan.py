@@ -27,7 +27,6 @@ def size_of(model):
 
 
 def gpu_memory_gb():
-    """Total memory of all visible GPUs, or 0 without a GPU."""
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, check=True).stdout
@@ -38,7 +37,6 @@ def gpu_memory_gb():
 
 
 def fits(model, memory_gb):
-    # bf16 weights take 2 GB per billion parameters; the rest is cache room for batched answers.
     return size_of(model) * 2 * 1.15 + 4 <= memory_gb
 
 

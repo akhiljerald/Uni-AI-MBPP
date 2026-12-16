@@ -1,6 +1,4 @@
-"""Setup B, plan then code (the control): one agent writes a short plan and then the code, in one answer."""
-
-from setups.common import CODER_SYSTEM, THINKING_TOKENS, deliverable, plan_instruction, task_text
+from setups.common import CODER_SYSTEM, PLAN_AND_CODE_TOKENS_PER_FUNCTION, deliverable, plan_instruction, task_text
 
 
 def prompt(group):
@@ -11,5 +9,5 @@ def prompt(group):
 
 
 def solve(agent, groups, seed):
-    budget = 896 * len(groups[0]) + (THINKING_TOKENS if agent.thinking else 0)
-    return [[reply] for reply in agent.ask(CODER_SYSTEM, [prompt(g) for g in groups], budget, seed)]
+    answers = agent.ask(CODER_SYSTEM, [prompt(group) for group in groups], PLAN_AND_CODE_TOKENS_PER_FUNCTION * len(groups[0]), seed)
+    return [[answer] for answer in answers]

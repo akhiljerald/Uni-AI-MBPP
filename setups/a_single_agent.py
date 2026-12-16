@@ -1,6 +1,4 @@
-"""Setup A, single agent (the baseline): one call, task in, code out."""
-
-from setups.common import CODE_ONLY, CODER_SYSTEM, THINKING_TOKENS, deliverable, task_text
+from setups.common import CODE_ONLY, CODE_TOKENS_PER_FUNCTION, CODER_SYSTEM, deliverable, task_text
 
 
 def prompt(group):
@@ -8,5 +6,5 @@ def prompt(group):
 
 
 def solve(agent, groups, seed):
-    budget = 512 * len(groups[0]) + (THINKING_TOKENS if agent.thinking else 0)
-    return [[reply] for reply in agent.ask(CODER_SYSTEM, [prompt(g) for g in groups], budget, seed)]
+    answers = agent.ask(CODER_SYSTEM, [prompt(group) for group in groups], CODE_TOKENS_PER_FUNCTION * len(groups[0]), seed)
+    return [[answer] for answer in answers]
