@@ -7,7 +7,7 @@ setups with the same model, the same tasks and the same random seeds. Only the i
 - **B · plan, then code:** one agent writes a plan and then the code, in the same answer.
 - **C · planner + coder:** a planner agent writes the plan and hands it to a separate coder agent.
 
-The findings are in [report.pdf](report.pdf).
+The findings are in [Jerald_AkhilTarun_432582_Report.pdf](Jerald_AkhilTarun_432582_Report.pdf).
 
 ## What is in this repository
 
@@ -19,9 +19,9 @@ The findings are in [report.pdf](report.pdf).
 | `setups/common.py` | What the setups share: system prompts and how a task is shown |
 | `run_all.py` | Loads the tasks and the model, runs the setups, grades the code and summarises each results folder |
 | `report.py` | Analysis of a results folder: pass rates, paired tests, variance, failure causes, planning and context use |
-| `make_pdf.py` | Builds `report.pdf` from a results folder |
+| `make_pdf.py` | Builds `Jerald_AkhilTarun_432582_Report.pdf` from a results folder |
 | `results/` | The results the report is based on |
-| `report.pdf` | The report |
+| `Jerald_AkhilTarun_432582_Report.pdf` | The report |
 
 ## The experiment in `results/`
 
@@ -48,7 +48,7 @@ mkdir -p results
 python run_all.py --selfcheck                   # no GPU: downloads MBPP+, checks tasks and composites
 python run_all.py --models qwen-coder,qwen3,gemma --k 1,2,3 --runs 3 --results results
 python run_all.py --models qwen-coder,qwen3 --k 5 --runs 3 --results results
-python make_pdf.py results report.pdf           # needs Google Chrome to print the PDF
+python make_pdf.py results Jerald_AkhilTarun_432582_Report.pdf  # needs Google Chrome to print the PDF
 ```
 
 Every finished attempt is written to `results/k<k>/<model>.jsonl` straight away. Running the same command

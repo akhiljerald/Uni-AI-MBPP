@@ -1,4 +1,4 @@
-"""Reads the result files that run_all.py wrote and computes everything make_pdf.py puts into report.pdf:
+"""Reads the result files that run_all.py wrote and computes everything make_pdf.py puts into the report PDF:
 pass rates, paired tests, run-to-run variance, failure causes, planning versus the single agent and context use."""
 
 import re

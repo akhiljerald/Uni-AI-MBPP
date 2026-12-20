@@ -1,7 +1,7 @@
-"""Builds report.pdf from the result files: a short A4 report with the answers to the three questions,
+"""Builds the report PDF from the result files: a short A4 report with the answers to the three questions,
 the charts and the planning analysis. Needs matplotlib and Google Chrome (used headless to print the page).
 
-  python make_pdf.py                         # reads ./results, writes ./report.pdf
+  python make_pdf.py                         # reads ./results, writes ./Jerald_AkhilTarun_432582_Report.pdf
   python make_pdf.py <results folder> <output pdf>
 """
 
@@ -22,7 +22,7 @@ import matplotlib.pyplot as plt
 import report
 
 RESULTS = Path(sys.argv[1] if len(sys.argv) > 1 else "results")
-OUT = Path(sys.argv[2] if len(sys.argv) > 2 else "report.pdf").resolve()
+OUT = Path(sys.argv[2] if len(sys.argv) > 2 else "Jerald_AkhilTarun_432582_Report.pdf").resolve()
 data = report.page_data(RESULTS)
 SETUPS = ["A", "B", "C"]
 NAMES = {"A": "single agent", "B": "plan, then code", "C": "planner + coder"}
