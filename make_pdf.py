@@ -27,6 +27,7 @@ data = report.page_data(RESULTS)
 SETUPS = ["A", "B", "C"]
 NAMES = {"A": "single agent", "B": "plan, then code", "C": "planner + coder"}
 COLORS = {"A": "#257de0", "B": "#f47230", "C": "#00b894"}
+REPOSITORY_URL = "https://github.com/akhiljerald/Uni-AI-MBPP/tree/master"
 models = data["models"]
 labels = data["labels"]
 plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "font.family": "DejaVu Sans",
@@ -254,7 +255,8 @@ body = [
                          f"Tasks: the first {data['tasks_at_k1']} tasks of {dataset_link}, each run {data['runs']} times per setup with sampling "
                          f"(temperature {report.run_all.TEMPERATURE}, top-p {report.run_all.TOP_P}). An attempt counts as solved when it passes all of the dataset's tests.",
                          "B is the control. It plans like C, but without a second agent, so it lets us separate the effect of planning from the effect of teamwork.",
-                         f"With only {data['tasks_at_k1']} tasks, a gap of less than about 10 points between two setups can be chance."])),
+                         f"With only {data['tasks_at_k1']} tasks, a gap of less than about 10 points between two setups can be chance.",
+                         f"Code and results: {link(REPOSITORY_URL, REPOSITORY_URL)}"])),
     section("2 · The three questions",
             "".join(f"<p class='answer'><b>{escape(q)}</b><br>{escape(a)}</p>" for q, a in answers),
             paragraph("Each row compares two setups on the same tasks and runs. \"Only first solved\" counts the attempts that only the first setup got right. "
