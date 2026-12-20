@@ -27,7 +27,7 @@ data = report.page_data(RESULTS)
 SETUPS = ["A", "B", "C"]
 NAMES = {"A": "single agent", "B": "plan, then code", "C": "planner + coder"}
 COLORS = {"A": "#257de0", "B": "#f47230", "C": "#00b894"}
-REPOSITORY_URL = "https://github.com/akhiljerald/Uni-AI-MBPP/tree/master"
+REPOSITORY_URL = "https://github.com/akhiljerald/Uni-AI-MBPP"
 models = data["models"]
 labels = data["labels"]
 plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "font.family": "DejaVu Sans",
